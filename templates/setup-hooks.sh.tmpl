@@ -1,0 +1,77 @@
+#!/bin/sh
+# setup-hooks.sh — wire this checkout to the committed hooks in .githooks/.
+#
+# RUN THIS FIRST IN ANY FRESH CHECKOUT. The repo carries the hook *files* but not
+# the *wiring*: `core.hooksPath` is local config and is never committed, so a fresh
+# clone is UNPROTECTED until this script runs. See {{RULES_DOC}}
+# and .githooks/README.md.
+#
+# It does two things, both idempotent and safe to re-run:
+#   1. sets core.hooksPath to the ABSOLUTE .githooks path — a relative value is
+#      resolved against each worktree's own checkout, so a worktree on a branch
+#      without .githooks/ would run no hooks at all, silently.
+#   2. restores the exec bit on the hook files — on a Windows drvfs mount (/mnt/c under WSL)
+#      which drops it, and git SILENTLY IGNORES a non-executable hook.
+
+set -eu
+
+TOP=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "setup-hooks: not inside a git repository." >&2
+  exit 1
+}
+
+# In a worktree, --show-toplevel is the worktree's own root, which may be on a
+# branch that has no .githooks/. Fall back to the main checkout (the parent of the
+# common git dir) so the path we install always points at a real hooks directory.
+if [ ! -f "$TOP/.githooks/pre-commit" ]; then
+  COMMON=$(cd "$TOP" && git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  [ -n "$COMMON" ] && TOP=$(dirname "$COMMON")
+fi
+
+HOOKS="$TOP/.githooks"
+if [ ! -f "$HOOKS/pre-commit" ]; then
+  echo "setup-hooks: no hooks found at $HOOKS — is this the {{REPO_NAME}} repo?" >&2
+  exit 1
+fi
+
+git config core.hooksPath "$HOOKS"
+
+# Filesystem exec bit (what git actually tests before running a hook).
+chmod +x "$HOOKS"/pre-commit "$HOOKS"/prepare-commit-msg 2>/dev/null || true
+
+# Recorded index mode. core.filemode is false here, so git will not notice a lost
+# exec bit on its own; only set the ones that are not already 100755, so a re-run
+# stages nothing.
+for h in pre-commit prepare-commit-msg; do
+  mode=$(git ls-files -s -- "$HOOKS/$h" 2>/dev/null | awk '{print $1}')
+  if [ -n "$mode" ] && [ "$mode" != "100755" ]; then
+    git update-index --chmod=+x -- "$HOOKS/$h"
+    echo "setup-hooks: staged mode fix ($mode -> 100755) on .githooks/$h — commit it."
+  fi
+done
+
+# Same repair for the criteria/Stop-gate scripts. They are invoked as `sh <script>`, so a
+# lost exec bit does not break them here — but it DOES break install.sh's own `-x` verify
+# check for whoever clones next, and a mode that flips back and forth shows up as a spurious
+# diff in every lane. Fix it once, in the same place, for the same reason.
+CRIT="$TOP/{{CRITERIA_DIR}}"
+if [ -d "$CRIT" ]; then
+  chmod +x "$CRIT"/check.sh "$CRIT"/stop-gate.sh 2>/dev/null || true
+  for s in check.sh stop-gate.sh; do
+    mode=$(git ls-files -s -- "$CRIT/$s" 2>/dev/null | awk '{print $1}')
+    if [ -n "$mode" ] && [ "$mode" != "100755" ]; then
+      git update-index --chmod=+x -- "$CRIT/$s"
+      echo "setup-hooks: staged mode fix ($mode -> 100755) on {{CRITERIA_DIR}}/$s — commit it."
+    fi
+  done
+fi
+
+echo "setup-hooks: core.hooksPath = $(git config core.hooksPath)"
+for h in pre-commit prepare-commit-msg; do
+  if [ -x "$HOOKS/$h" ]; then
+    echo "setup-hooks: .githooks/$h executable OK"
+  else
+    echo "setup-hooks: WARNING — .githooks/$h is NOT executable; git will ignore it." >&2
+  fi
+done
+echo "setup-hooks: done. Rules: {{RULES_DOC}}"

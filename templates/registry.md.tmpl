@@ -1,0 +1,30 @@
+# {{REGISTRY_BASENAME}} — live agent registry for this shared checkout
+
+**Machine-read file.** `.githooks/pre-commit` parses the table below on every commit.
+Keep the column order and the leading/trailing `|` — a malformed row is ignored, which
+silently weakens the check.
+
+## Protocol
+
+1. **On start** — read this file. If your `owns_path_prefixes` overlap a LIVE row owned by a
+   different `session_id`, **do not start**: report the collision and stop.
+   Non-overlapping (disjoint) prefixes may run in parallel.
+2. **Append your row** *before* your first write to disk. Registering after you start writing
+   defeats the point.
+3. **On finish** — remove your row. A row left behind blocks the next agent.
+4. **Worktree-isolated sessions register here too.** A worktree gives you your own index, not
+   your own shared prose or your own branch history. Isolation removes the staging-collision
+   class, not the lane-collision class.
+5. **`session_id`** — any stable, unique string (date + short task slug is fine, e.g.
+   `2026-01-15-auth-refactor`). Export it as `AGENT_SESSION_ID` so the pre-commit hook can tell
+   *your* row from someone else's; if it is unset the hook can only warn, never block.
+6. **`owns_path_prefixes`** — space-separated, repo-relative. Claim the narrowest prefixes that
+   cover your writes.{{SERIAL_LANE_NOTE}}
+
+## Live rows
+
+| session_id | started_utc | owns_path_prefixes | task |
+|---|---|---|---|
+<!-- EXAMPLE ROW — commented out, not live. Copy the shape, not the contents:
+| 2026-01-15-auth-refactor | 2026-01-15T09:00Z | src/auth/ tests/auth/ | rewrite the token refresh path |
+-->

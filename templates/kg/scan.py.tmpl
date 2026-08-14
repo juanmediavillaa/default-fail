@@ -1,0 +1,963 @@
+#!/usr/bin/env python3
+"""Repository knowledge-graph scanner (blueprint edition).
+
+GENERIC EXTRACTORS ONLY: Python AST imports/calls, path literals, markdown links,
+LaTeX refs, config key/value paths, registry lane rows. The project-specific
+extractors from the original project (a prose-to-result provenance spine, component-directory
+naming, canonical-tree deduplication) were CUT rather than generalised -- see
+LIMITS.md. Add your own in parse_file().
+
+    python .kg/scan.py                      # full rebuild
+    python .kg/scan.py --incremental        # re-parse only what changed since manifest.json
+    python .kg/scan.py --incremental --paths a.py b.md
+    python .kg/scan.py --verify             # drift report; exit 1 if stale
+    python .kg/scan.py --out DIR            # write elsewhere (determinism self-check)
+
+Determinism: nodes.jsonl / edges.jsonl / manifest.json are a pure function of
+(working-tree content, git HEAD). No wall clock anywhere in them -- every timestamp is the
+HEAD committer time. Run metadata goes to .kg/cache/last_run.json, which is gitignored.
+
+Forbidden-file rule (R8) is enforced in ONE place, `openable()`. Nothing else reads bytes.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+# ROOT climbs one level per KG_DIR component, so a nested KG_DIR (tools/kg) still
+# lands on the repo root. Rendered from the config — ".kg" was hardcoded here while
+# the rest of the file templatized it, so a non-default KG_DIR wrote to the wrong dir.
+_KG_PARTS = [p for p in "{{KG_DIR}}".split("/") if p]
+ROOT = Path(__file__).resolve().parents[len(_KG_PARTS)]  # file-anchored: worktree-correct
+KG = ROOT / "{{KG_DIR}}"
+
+
+def _norm(p: str) -> str:
+    """normpath, but always forward slashes: node ids are repo-relative POSIX paths,
+    and native Windows Python returns backslashes that create phantom duplicate nodes."""
+    return os.path.normpath(p).replace("\\", "/")
+
+# ---------------------------------------------------------------- exclusion rules (R8)
+EXCLUDE_PREFIXES = tuple(list("{{KG_EXCLUDE}}".split()) + ["{{KG_DIR}}/"])
+EXCLUDE_CONTAINS = ("/__pycache__/", "/.venv/", "/.ipynb_checkpoints/")
+NEVER_OPEN_EXT = {".parquet", ".pkl", ".pt", ".pth", ".ckpt", ".zip", ".npz", ".db", ".npy"}
+CSV_EXT = {".csv"}                                      # header + row count only
+BINARY_EXT = {".png", ".pdf", ".jpg", ".jpeg", ".gif", ".ico", ".pptx", ".docx",
+              ".xlsx", ".woff", ".ttf", ".eot", ".svg", ".zip", ".gz", ".crt", ".key"}
+TEXT_EXT = {".py", ".md", ".tex", ".txt", ".bib", ".json", ".toml", ".yaml", ".yml",
+            ".cfg", ".ini", ".sh", ".service", ".timer", ".cls", ".sty", ".html",
+            ".js", ".css", ".gitignore", ".gitattributes", ""}
+MAX_TEXT_BYTES = 2_000_000
+
+DATA_ROOTS = tuple("{{KG_NEVER_OPEN_DIRS}}".split())
+REMOTE_ROOTS = tuple(x for x in "{{KG_REMOTE_ROOTS}}".split() if x)
+PLAYBOOKS = set(p for p in "{{PLAYBOOK_PATH}} {{RULES_DOC}} {{REGISTRY_PATH}} CLAUDE.md".split() if p)
+
+READ_CALLS = {"read_csv", "read_parquet", "read_json", "read_text", "read_bytes", "load",
+              "loadtxt", "imread", "read_feather", "read_pickle", "read_excel"}
+WRITE_CALLS = {"savefig", "to_csv", "to_parquet", "to_json", "write_text", "write_bytes",
+               "write_parquet", "write_csv", "dump", "savez", "save", "imsave", "mkdir"}
+
+# Rendered from KG_PATH_ROOTS in your config. This is how a bare string in source code
+# is recognised as a repo path, so it is the most project-specific line in the scanner.
+#
+# It used to be a hardcoded list of the original repository's directories, with the
+# templated form never wired up: install.sh substituted {{KG_PATH_ROOTS_RE}} but the
+# template did not contain it, so setting KG_PATH_ROOTS did nothing and every install
+# silently inherited another project's directory names. Fixed here; see FINDINGS.md.
+PATH_RE = re.compile(
+    r"(?:{{KG_PATH_ROOTS_RE}})/[A-Za-z0-9_./+-]+")
+MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)")
+WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+TEX_REF_RE = re.compile(r"\\ref\{([^}]+)\}")
+TEX_LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
+TEX_INCG_RE = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}")
+TEX_INC_RE = re.compile(r"\\(?:include|input)\{([^}]+)\}")
+TEX_SEC_RE = re.compile(r"\\(chapter|section)\*?\{([^}]+)\}")
+CONST_RE = re.compile(r"^\s*([A-Z][A-Z0-9_]*)\s*=\s*[\"']([^\"']+)[\"']")
+
+
+# ------------------------------------------------------------------------ utilities
+def git(*args: str) -> str:
+    r = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
+    return r.stdout
+
+
+def head_ts() -> str:
+    t = git("log", "-1", "--format=%cI").strip()
+    return t or "1970-01-01T00:00:00+00:00"
+
+
+def excluded(rel: str) -> bool:
+    if any(rel.startswith(p) for p in EXCLUDE_PREFIXES):
+        return True
+    if any(c in rel for c in EXCLUDE_CONTAINS):
+        return True
+    return False
+
+
+def in_logs(rel: str) -> bool:
+    return rel.startswith("logs/") or "/logs/" in rel
+
+
+def openable(rel: str) -> bool:
+    """THE forbidden-file gate. Nothing outside this function decides what may be read."""
+    ext = Path(rel).suffix.lower()
+    if in_logs(rel):
+        return False
+    if ext in NEVER_OPEN_EXT or ext in CSV_EXT or ext in BINARY_EXT:
+        return False
+    if ext not in TEXT_EXT:
+        return False
+    p = ROOT / rel
+    try:
+        if p.stat().st_size > MAX_TEXT_BYTES:
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def read_text(rel: str) -> str | None:
+    if not openable(rel):
+        return None
+    try:
+        return (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def sha256_bytes(rel: str) -> str | None:
+    """Only ever called on files that passed openable()."""
+    try:
+        h = hashlib.sha256()
+        with open(ROOT / rel, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def stat_of(rel: str) -> tuple[int, int]:
+    try:
+        st = (ROOT / rel).stat()
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return -1, -1
+
+
+def csv_shape(rel: str) -> tuple[str | None, int | None]:
+    """Header line and row count ONLY. Row contents are never returned (R8)."""
+    try:
+        with open(ROOT / rel, "r", encoding="utf-8", errors="replace") as fh:
+            header = fh.readline().rstrip("\n")[:240]
+            n = sum(1 for _ in fh)
+        return header, n
+    except OSError:
+        return None, None
+
+
+def jdump(obj) -> str:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+# --------------------------------------------------------------------- classification
+def lang_of(rel: str) -> str | None:
+    return {".py": "python", ".md": "markdown", ".tex": "latex", ".cls": "latex",
+            ".sty": "latex", ".bib": "latex", ".json": "json", ".toml": "toml",
+            ".yaml": "yaml", ".yml": "yaml", ".sh": "shell", ".html": "html",
+            ".js": "javascript", ".css": "css", ".txt": "text",
+            ".service": "systemd", ".timer": "systemd"}.get(Path(rel).suffix.lower())
+
+
+def node_type(rel: str, text: str | None) -> str:
+    ext = Path(rel).suffix.lower()
+    if rel in PLAYBOOKS or rel.startswith(".githooks/"):
+        return "playbook"
+    if ext == ".py":
+        base = Path(rel).name
+        if rel.startswith("tests/") or "/tests/" in rel or base.startswith("test_") \
+           or base.endswith("_test.py"):
+            return "test"
+        if text and "__main__" in text:
+            return "script"
+        if "/scripts/" in rel:
+            return "script"
+        return "module"
+    if in_logs(rel) or ext in NEVER_OPEN_EXT or ext in CSV_EXT:
+        return "dataset-stub"
+    if any(rel.startswith(d) for d in DATA_ROOTS):
+        return "dataset-stub"
+    if ext in {".png", ".pdf", ".html", ".jpg", ".jpeg", ".gif", ".aux", ".pptx", ".docx"}:
+        return "artifact"
+    if ext in {".json", ".toml", ".yaml", ".yml", ".cfg", ".ini", ".service", ".timer",
+               ".gitignore", ".gitattributes"}:
+        return "config"
+    if ext in {".md", ".tex", ".txt", ".bib", ".cls", ".sty"}:
+        return "doc"
+    if ext == ".sh":
+        return "script"
+    return "artifact"
+
+
+def topics_of(rel: str, text: str | None) -> list[str]:
+    t = set()
+    top = rel.split("/")[0]
+    t.add(top if top else "root")
+    # Topic tagging is intentionally minimal here. The original derived domain topics from
+    # project vocabulary; that list was CUT rather than generalised. Add your own keyword
+    # pairs if you want richer topics.
+    for kw, tag in (("test", "tests"), ("doc", "docs"), ("script", "scripts")):
+        if kw in rel.lower():
+            t.add(tag)
+    return sorted(t)
+
+
+def title_of(rel: str, text: str | None, ntype: str) -> str:
+    if text:
+        if ntype in ("doc", "playbook") and rel.endswith(".md"):
+            for line in text.splitlines()[:12]:
+                if line.startswith("# "):
+                    return line[2:].strip()[:160]
+        if rel.endswith(".py"):
+            try:
+                mod = ast.parse(text)
+                d = ast.get_docstring(mod)
+                if d:
+                    return d.strip().splitlines()[0][:160]
+            except SyntaxError:
+                pass
+        if rel.endswith(".tex"):
+            m = TEX_SEC_RE.search(text)
+            if m:
+                return m.group(2)[:160]
+    return Path(rel).name
+
+
+# -------------------------------------------------------------------------- the graph
+class Graph:
+    def __init__(self, ts: str):
+        self.nodes: dict[str, dict] = {}
+        self.edges: dict[tuple, dict] = {}
+        self.ts = ts
+
+    def node(self, nid: str, **kw) -> dict:
+        n = self.nodes.get(nid)
+        if n is None:
+            n = {"id": nid, "type": "artifact", "path": nid, "title": Path(nid).name,
+                 "lang": None, "loc": None, "summary": None, "symbols": [], "topics": [],
+                 "status": "ok", "hash": None, "last_scanned": self.ts, "remote": False}
+            self.nodes[nid] = n
+        for k, v in kw.items():
+            if v is not None:
+                n[k] = v
+        return n
+
+    def edge(self, src, dst, etype, evidence, confidence, by, status="ok"):
+        if not evidence:
+            return                       # SCHEMA: no evidence line -> no edge, ever
+        key = (src, etype, dst, evidence)
+        if key in self.edges:
+            return
+        self.edges[key] = {"src": src, "dst": dst, "type": etype, "evidence": evidence,
+                           "confidence": confidence, "discovered_by": by,
+                           "status": status, "ts": self.ts}
+
+
+# ---------------------------------------------------------------------- path resolving
+def resolve_target(g: Graph, raw: str, universe: set[str]) -> tuple[str | None, bool]:
+    """Return (node_id, is_remote). None means unresolvable -> caller marks dangling."""
+    if not raw:
+        return None, False
+    for r in REMOTE_ROOTS:                                  # R6
+        if raw.startswith(r):
+            return "remote:" + raw, True
+    cand = raw.split("#")[0].strip().strip("'\"").rstrip("/")
+    if not cand or cand.startswith(("http://", "https://", "mailto:")):
+        return None, False
+    cand = cand.lstrip("./")
+    if cand in universe:
+        return cand, False
+    if (ROOT / cand).exists():
+        return cand, False
+    # results/<component> directory reference
+    m = re.match(r"^(results/[^/]+)/?$", cand)
+    if m and (ROOT / m.group(1)).exists():
+        return m.group(1), False
+    return None, False
+
+
+def stub_node(g: Graph, nid: str, remote: bool) -> None:
+    if nid in g.nodes:
+        return
+    if remote:
+        g.node(nid, type="dataset-stub", path=nid[len("remote:"):], status="stub",
+               remote=True, title=Path(nid[len("remote:"):]).name,
+               topics=["remote", "data"])
+        return
+    size, mt = stat_of(nid)
+    ntype = node_type(nid, None)
+    n = g.node(nid, type=ntype, path=nid, status="stub", title=Path(nid).name,
+               topics=topics_of(nid, None), lang=lang_of(nid))
+    n["loc"] = None
+    if size >= 0:
+        n["symbols"] = [f"size={size}"]
+    if Path(nid).suffix.lower() in CSV_EXT and size >= 0:
+        hdr, rows = csv_shape(nid)
+        if hdr is not None:
+            n["symbols"] = [f"size={size}", f"rows={rows}"]
+            n["summary"] = ("CSV, %s rows. Header: %s" % (rows, hdr))[:240]
+
+
+# ------------------------------------------------------------------- python extraction
+def py_module_id(rel: str) -> str:
+    return rel[:-3].replace("/", ".")
+
+
+def build_py_index(universe: set[str]) -> dict[str, str]:
+    """dotted module name -> repo path, for intra-repo import resolution."""
+    idx = {}
+    for rel in universe:
+        if rel.endswith(".py"):
+            idx[py_module_id(rel)] = rel
+            if rel.endswith("/__init__.py"):
+                idx[py_module_id(rel)[: -len(".__init__")]] = rel
+    return idx
+
+
+def scan_python(g: Graph, rel: str, text: str, universe: set[str], pyidx: dict[str, str]) -> None:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        g.node(rel, status="parse-failed",
+               summary=f"parse-failed: {type(e).__name__}: {str(e)[:180]}")
+        return
+    syms, imported_repo = [], {}
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            syms.append(n.name)
+    g.node(rel, symbols=sorted(syms))
+
+    pkg = rel.rsplit("/", 1)[0].replace("/", ".") if "/" in rel else ""
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                _import_edge(g, rel, a.name, n.lineno, pyidx, imported_repo, a.asname or a.name)
+        elif isinstance(n, ast.ImportFrom):
+            mod = n.module or ""
+            if n.level:                                  # relative import
+                parts = pkg.split(".") if pkg else []
+                base = ".".join(parts[: len(parts) - (n.level - 1)]) if n.level > 1 else pkg
+                mod = f"{base}.{mod}" if mod else base
+            for a in n.names:
+                full = f"{mod}.{a.name}" if mod else a.name
+                tgt = _import_edge(g, rel, mod, n.lineno, pyidx, imported_repo,
+                                   a.asname or a.name, submodule=full)
+                if tgt:
+                    imported_repo[a.asname or a.name] = tgt
+
+    # calls into imported repo symbols
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            fn = n.func
+            name = fn.id if isinstance(fn, ast.Name) else (
+                fn.value.id if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                else None)
+            if name and name in imported_repo:
+                g.edge(rel, imported_repo[name], "calls", f"{rel}:{n.lineno}",
+                       "verified", "python-ast")
+
+    _python_paths(g, rel, text, tree, universe)
+
+
+def _import_edge(g, rel, mod, lineno, pyidx, imported_repo, alias, submodule=None):
+    if not mod:
+        return None
+    for cand in ([submodule, mod] if submodule else [mod]):
+        if cand and cand in pyidx:
+            tgt = pyidx[cand]
+            if tgt != rel:
+                g.edge(rel, tgt, "imports", f"{rel}:{lineno}", "verified", "python-ast")
+            imported_repo[alias] = tgt
+            return tgt
+    top = mod.split(".")[0]
+    if top in ("__future__", "os", "sys", "re", "json", "ast", "math", "time", "pathlib", "typing",
+               "collections", "itertools", "functools", "subprocess", "hashlib", "random",
+               "datetime", "dataclasses", "argparse", "logging", "warnings", "glob",
+               "shutil", "csv", "io", "traceback", "textwrap", "copy", "pickle", "sqlite3",
+               "unittest", "asyncio", "threading", "concurrent", "contextlib", "enum",
+               "statistics", "string", "uuid", "urllib", "socket", "struct", "signal",
+               "tempfile", "gzip", "base64", "abc", "inspect", "operator", "heapq", "bisect"):
+        return None
+    ext = f"ext:{top}"
+    g.node(ext, type="external", path=top, title=top, status="stub", topics=["external"])
+    g.edge(rel, ext, "imports", f"{rel}:{lineno}", "verified", "python-ast")
+    return None
+
+
+def _python_paths(g, rel, text, tree, universe):
+    """Path literals -> reads_artifact / writes_artifact. Direction from the call context
+    where visible (verified), else from the constant's name (inferred)."""
+    lines = text.splitlines()
+    ctx: dict[str, str] = {}           # literal -> 'r' | 'w'
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            fn = n.func
+            fname = fn.attr if isinstance(fn, ast.Attribute) else (
+                fn.id if isinstance(fn, ast.Name) else None)
+            if not fname:
+                continue
+            direction = None
+            if fname in READ_CALLS:
+                direction = "r"
+            elif fname in WRITE_CALLS:
+                direction = "w"
+            elif fname == "open":
+                mode = "r"
+                if len(n.args) > 1 and isinstance(n.args[1], ast.Constant):
+                    mode = str(n.args[1].value)
+                for kw in n.keywords or []:
+                    if kw.arg == "mode" and isinstance(kw.value, ast.Constant):
+                        mode = str(kw.value.value)
+                direction = "w" if any(c in mode for c in "wax") else "r"
+            if direction:
+                for a in list(n.args) + [k.value for k in (n.keywords or [])]:
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                        ctx[a.value] = direction
+
+    seen: set[tuple[str, int]] = set()
+    for i, line in enumerate(lines, 1):
+        for m in PATH_RE.finditer(line):
+            raw = m.group(0).rstrip(".,);'\"")
+            if (raw, i) in seen:
+                continue
+            seen.add((raw, i))
+            tgt, remote = resolve_target(g, raw, universe)
+            ev = f"{rel}:{i}"
+            direction = ctx.get(raw)
+            cm = CONST_RE.match(line)
+            conf = "verified" if direction else "inferred"
+            if direction is None:
+                nm = cm.group(1) if cm else ""
+                direction = "w" if any(k in nm for k in ("OUT", "FIG", "LOG", "DST", "DEST")) \
+                    else "r"
+            etype = "writes_artifact" if direction == "w" else "reads_artifact"
+            if tgt is None:
+                g.edge(rel, raw, etype, ev, "inferred", "path-literal", status="dangling")
+            else:
+                stub_node(g, tgt, remote)
+                g.edge(rel, tgt, etype, ev, conf, "path-literal")
+
+
+# ---------------------------------------------------------------- markdown / latex / cfg
+def scan_markdown(g: Graph, rel: str, text: str, universe: set[str]) -> None:
+    base = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    for i, line in enumerate(text.splitlines(), 1):
+        for m in MD_LINK_RE.finditer(line):
+            raw = m.group(1)
+            cand = raw if raw.startswith(("http", "/")) else _norm(
+                os.path.join(base, raw)) if base else raw
+            tgt, remote = resolve_target(g, cand, universe)
+            ev = f"{rel}:{i}"
+            if raw.startswith("http"):
+                nid = "ext:" + raw.split("/")[2] if "/" in raw[8:] else "ext:" + raw
+                g.node(nid, type="external", path=raw, title=nid[4:], status="stub",
+                       topics=["external"])
+                g.edge(rel, nid, "references", ev, "verified", "markdown")
+            elif tgt:
+                stub_node(g, tgt, remote)
+                g.edge(rel, tgt, "references", ev, "verified", "markdown")
+            else:
+                g.edge(rel, raw, "references", ev, "inferred", "markdown", status="dangling")
+        for m in PATH_RE.finditer(line):
+            raw = m.group(0).rstrip(".,);'\"`")
+            tgt, remote = resolve_target(g, raw, universe)
+            if tgt:
+                stub_node(g, tgt, remote)
+                g.edge(rel, tgt, "references", f"{rel}:{i}", "verified", "markdown-path")
+
+
+def scan_latex(g: Graph, rel: str, text: str, universe: set[str], labels: dict[str, str]) -> None:
+    base = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    syms = []
+    for i, line in enumerate(text.splitlines(), 1):
+        for m in TEX_LABEL_RE.finditer(line):
+            syms.append(m.group(1))
+        for m in TEX_INCG_RE.finditer(line):
+            raw = m.group(1)
+            for cand in (_norm(os.path.join(base, raw)),
+                         _norm(os.path.join(base, raw + ".png")),
+                         _norm(os.path.join(base, "figures", Path(raw).name))):
+                tgt, remote = resolve_target(g, cand, universe)
+                if tgt:
+                    g.edge(rel, tgt, "references", f"{rel}:{i}", "verified", "latex-graphic")
+                    break
+            else:
+                g.edge(rel, raw, "references", f"{rel}:{i}", "inferred", "latex-graphic",
+                       status="dangling")
+        for m in TEX_INC_RE.finditer(line):
+            raw = m.group(1)
+            cand = _norm(os.path.join(base, raw + ".tex"))
+            tgt, _ = resolve_target(g, cand, universe)
+            if tgt:
+                g.edge(rel, tgt, "references", f"{rel}:{i}", "verified", "latex-include")
+        for m in TEX_REF_RE.finditer(line):
+            lab = m.group(1)
+            tgt = labels.get(lab)
+            if tgt and tgt != rel:
+                g.edge(rel, tgt, "references", f"{rel}:{i}", "verified", "latex-ref")
+            elif not tgt:
+                g.edge(rel, f"label:{lab}", "references", f"{rel}:{i}", "inferred",
+                       "latex-ref", status="dangling")
+    if syms:
+        g.node(rel, symbols=sorted(set(syms))[:200])
+
+
+KV_RE = re.compile(r"""^\s*(?:-\s*)?["']?([A-Za-z_][\w.-]*)["']?\s*[:=]\s*["']?([^"'#\n]+)""")
+
+
+def scan_config_kv(g: Graph, rel: str, text: str, universe: set[str]) -> list[str]:
+    """Line-based key/value extraction for TOML/YAML/INI.
+
+    scan_config() only ever parsed JSON, so pyproject.toml and every package-local config.yaml
+    were opened and then silently ignored -- which is why pyproject.toml had in-degree zero. No
+    YAML or TOML dependency is assumed; this is deterministic and carries a real line number.
+    """
+    keys = []
+    for i, line in enumerate(text.splitlines(), 1):
+        m = KV_RE.match(line)
+        if m:
+            keys.append(m.group(1))
+        for pm in PATH_RE.finditer(line):
+            raw = pm.group(0).rstrip(".,);'\"`")
+            tgt, remote = resolve_target(g, raw, universe)
+            if tgt:
+                stub_node(g, tgt, remote)
+                g.edge(rel, tgt, "configures", f"{rel}:{i}", "verified", "config-kv")
+    if rel.endswith("pyproject.toml"):
+        # declared packages are dotted names, not paths: map them to their directories
+        for i, line in enumerate(text.splitlines(), 1):
+            for pkg in re.findall(r"[\"']([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*)[\"']", line):
+                d = pkg.replace(".", "/")
+                if (ROOT / d).is_dir() and d.split("/")[0] not in ("build", "dist"):
+                    g.edge(rel, d, "configures", f"{rel}:{i}", "verified", "pyproject-packages")
+    return keys
+
+
+def scan_config(g: Graph, rel: str, text: str, universe: set[str]) -> None:
+    keys = []
+    if not rel.endswith(".json"):
+        keys = scan_config_kv(g, rel, text, universe)
+        if keys:
+            g.node(rel, symbols=sorted(set(keys))[:100])
+        return
+    try:
+        if rel.endswith(".json"):
+            obj = json.loads(text)
+            def walk(o, path=""):
+                if isinstance(o, dict):
+                    for k, v in o.items():
+                        keys.append(k)
+                        walk(v, f"{path}.{k}" if path else k)
+                elif isinstance(o, list):
+                    for v in o[:200]:
+                        walk(v, path)
+                elif isinstance(o, str):
+                    for m in PATH_RE.finditer(o):
+                        raw = m.group(0).rstrip(".,);'\"")
+                        tgt, remote = resolve_target(g, raw, universe)
+                        line = 1
+                        for i, ln in enumerate(text.splitlines(), 1):
+                            if o[:40] in ln:
+                                line = i
+                                break
+                        if tgt:
+                            stub_node(g, tgt, remote)
+                            g.edge(rel, tgt, "configures", f"{rel}:{line}", "inferred",
+                                   "config-path")
+            walk(obj)
+    except (json.JSONDecodeError, RecursionError) as e:
+        g.node(rel, status="parse-failed", summary=f"parse-failed: {str(e)[:180]}")
+        return
+    if keys:
+        g.node(rel, symbols=sorted(set(keys))[:100])
+
+
+# ----------------------------------------------------------------- the cites_result spine
+
+
+
+
+
+# ------------------------------------------------------------------------- REPORT.md code
+
+
+
+# ----------------------------------------------------------------------- registry edges
+def scan_registry(g: Graph, universe: set[str]) -> None:
+    # Rendered from the config — this was the ORIGINAL project's hardcoded registry
+    # path, so every adopting repo silently scanned a file that does not exist.
+    rel = "{{REGISTRY_PATH}}"
+    text = read_text(rel)
+    if not text:
+        return
+    for i, line in enumerate(text.splitlines(), 1):
+        if not line.startswith("|") or line.startswith("|---"):
+            continue
+        f = [c.strip() for c in line.strip("|").split("|")]
+        if len(f) < 4 or f[0] in ("session_id",):
+            continue
+        for pref in f[2].split():
+            tgt, remote = resolve_target(g, pref, universe)
+            if tgt:
+                g.edge(rel, tgt, "documents", f"{rel}:{i}", "verified", "lane-registry")
+
+
+
+# ----------------------------------------------------------------------------- main scan
+def collect_universe() -> list[str]:
+    tracked = [p for p in git("ls-files").splitlines() if p]
+    untracked = [p for p in git("ls-files", "--others", "--exclude-standard").splitlines() if p]
+    allp = sorted(set(tracked) | set(untracked))
+    return [p for p in allp if not excluded(p)]
+
+
+DERIVED_BY = {"test-reverse", "write-reverse", "lane-registry"}
+
+
+def parse_file(g: Graph, rel: str, universe: set[str], tracked: set[str],
+               pyidx: dict[str, str], labels: dict[str, str], ts: str) -> tuple[dict, str | None]:
+    """ALL per-file work: the node and every edge whose evidence line lives in this file.
+
+    Returns (manifest_record, sha256|None). This is the single unit of work shared by the
+    full scan and the incremental scan -- which is what makes `--incremental` genuinely
+    incremental rather than a full scan wearing a costume.
+    """
+    text = read_text(rel)
+    ntype = node_type(rel, text)
+    size, mt = stat_of(rel)
+    h = sha256_bytes(rel) if openable(rel) else None
+    n = g.node(rel, type=ntype, path=rel, lang=lang_of(rel),
+               title=title_of(rel, text, ntype),
+               loc=(len(text.splitlines()) if text is not None else None),
+               topics=topics_of(rel, text), hash=h,
+               status=("ok" if rel in tracked else "untracked"))
+    if ntype == "dataset-stub" and Path(rel).suffix.lower() in CSV_EXT:
+        hdr, rows = csv_shape(rel)
+        if hdr is not None:
+            n["symbols"] = [f"rows={rows}"]
+            n["summary"] = (f"CSV, {rows} rows. Header: {hdr}")[:240]
+
+    m = re.match(r"^(results/[^/]+)/", rel)
+    if m:
+        cid = m.group(1)
+        g.node(cid, type="result", path=cid, title=cid.split("/")[-1],
+               topics=topics_of(cid, None))
+        g.edge(cid, rel, "documents", f"{rel}:0", "verified", "component-tree")
+
+    if text is not None:
+        if rel.endswith(".py"):
+            scan_python(g, rel, text, universe, pyidx)
+        elif rel.endswith(".md"):
+            scan_markdown(g, rel, text, universe)
+        elif rel.endswith((".tex", ".cls", ".sty")):
+            scan_latex(g, rel, text, universe, labels)
+        elif rel.endswith((".json", ".toml", ".yaml", ".yml", ".cfg", ".ini")):
+            scan_config(g, rel, text, universe)
+
+    return ({"sha256": h, "size": size, "mtime_ns": mt, "last_scanned": ts,
+             "schema_version": SCHEMA_VERSION}, h)
+
+
+def derived_edges(g: Graph) -> None:
+    """Edges computed FROM other edges. Always dropped and recomputed together, so an
+    incremental pass can never leave a stale reverse edge behind."""
+    for e in list(g.edges.values()):
+        if e["discovered_by"] in DERIVED_BY:
+            continue
+        if e["type"] == "imports" and g.nodes.get(e["src"], {}).get("type") == "test":
+            g.edge(e["dst"], e["src"], "tested_by", e["evidence"], e["confidence"],
+                   "test-reverse")
+        if e["type"] == "writes_artifact" and e["status"] == "ok":
+            g.edge(e["dst"], e["src"], "derived_from", e["evidence"], e["confidence"],
+                   "write-reverse")
+
+
+def apply_summaries(g: Graph, summaries: dict[str, str]) -> None:
+    for n in g.nodes.values():
+        h = n.get("hash")
+        if h and h in summaries:
+            n["summary"] = summaries[h][:240]
+        elif n["summary"] is None and n["type"] not in ("dataset-stub", "external"):
+            if n["status"] == "ok":
+                n["status"] = "summary-pending"
+
+
+def gc_stubs(g: Graph) -> int:
+    """Drop stub/external nodes that no surviving edge touches. Real files are never GC'd."""
+    touched = set()
+    for e in g.edges.values():
+        touched.add(e["src"])
+        touched.add(e["dst"])
+    dead = [nid for nid, n in g.nodes.items()
+            if n["status"] == "stub" and nid not in touched]
+    for nid in dead:
+        del g.nodes[nid]
+    return len(dead)
+
+
+def full_scan(ts: str, summaries: dict[str, str]) -> tuple[Graph, dict]:
+    universe_list = collect_universe()
+    universe = set(universe_list)
+    tracked = set(p for p in git("ls-files").splitlines() if p)
+    g = Graph(ts)
+    pyidx = build_py_index(universe)
+    manifest = {"schema_version": SCHEMA_VERSION, "head": git("rev-parse", "HEAD").strip(),
+                "files": {}, "labels": {}}
+    hashes: dict[str, str] = {}
+
+    # LaTeX label index, persisted so an incremental pass need not re-read every .tex
+    labels: dict[str, str] = {}
+    for rel in universe_list:
+        if rel.endswith(".tex"):
+            t = read_text(rel)
+            if t:
+                for m in TEX_LABEL_RE.finditer(t):
+                    labels.setdefault(m.group(1), rel)
+
+    for rel in universe_list:
+        rec, h = parse_file(g, rel, universe, tracked, pyidx, labels, ts)
+        manifest["files"][rel] = rec
+        if h:
+            hashes[rel] = h
+
+    scan_registry(g, universe)
+    derived_edges(g)
+    apply_summaries(g, summaries)
+    gc_stubs(g)
+    manifest["labels"] = labels
+    acc = KG / "accuracy.json"
+    if acc.exists():
+        try:
+            manifest["accuracy"] = json.loads(acc.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
+    return g, manifest
+
+
+# --------------------------------------------------------------------------- write/verify
+def write_graph(g: Graph, manifest: dict, outdir: Path) -> None:
+    outdir.mkdir(parents=True, exist_ok=True)
+    with open(outdir / "nodes.jsonl", "w", encoding="utf-8", newline="\n") as fh:
+        for nid in sorted(g.nodes):
+            n = dict(g.nodes[nid])
+            n["symbols"] = sorted(set(n.get("symbols") or []))
+            n["topics"] = sorted(set(n.get("topics") or []))
+            fh.write(jdump(n) + "\n")
+    with open(outdir / "edges.jsonl", "w", encoding="utf-8", newline="\n") as fh:
+        for key in sorted(g.edges):
+            fh.write(jdump(g.edges[key]) + "\n")
+    with open(outdir / "manifest.json", "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=1) + "\n")
+
+
+def load_summaries() -> dict[str, str]:
+    p = KG / "cache" / "summaries.json"
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def cmd_verify() -> int:
+    mp = KG / "manifest.json"
+    if not mp.exists():
+        print("VERIFY: no manifest.json -- graph has never been built")
+        return 1
+    man = json.loads(mp.read_text(encoding="utf-8"))
+    if man.get("schema_version") != SCHEMA_VERSION:
+        print(f"VERIFY: schema drift {man.get('schema_version')} != {SCHEMA_VERSION}")
+        return 1
+    old = man["files"]
+    cur = set(collect_universe())
+    added = sorted(cur - set(old))
+    removed = sorted(set(old) - cur)
+    changed = []
+    for rel in sorted(cur & set(old)):
+        rec = old[rel]
+        if rec.get("sha256"):
+            if sha256_bytes(rel) != rec["sha256"]:
+                changed.append(rel)
+        else:
+            size, mt = stat_of(rel)
+            if size != rec.get("size"):
+                changed.append(rel)
+    n = len(added) + len(removed) + len(changed)
+    print(f"VERIFY: added={len(added)} removed={len(removed)} changed={len(changed)}")
+    for lbl, xs in (("+", added), ("-", removed), ("~", changed)):
+        for x in xs[:20]:
+            print(f"  {lbl} {x}")
+    return 1 if n else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--incremental", action="store_true")
+    ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--paths", nargs="*", default=None)
+    ap.add_argument("--out", default=str(KG))
+    ap.add_argument("--quiet", action="store_true")
+    a = ap.parse_args()
+
+    if a.verify:
+        return cmd_verify()
+
+    ts = head_ts()
+    summaries = load_summaries()
+
+    if a.incremental:
+        rc = _incremental(ts, summaries, a.paths, Path(a.out), a.quiet)
+        return rc
+
+    g, manifest = full_scan(ts, summaries)
+    write_graph(g, manifest, Path(a.out))
+    if not a.quiet:
+        print(f"FULL SCAN: {len(g.nodes)} nodes, {len(g.edges)} edges -> {a.out}")
+    return 0
+
+
+def load_graph(outdir: Path, ts: str) -> Graph:
+    g = Graph(ts)
+    np_ = outdir / "nodes.jsonl"
+    ep = outdir / "edges.jsonl"
+    if np_.exists():
+        for line in np_.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                n = json.loads(line)
+                g.nodes[n["id"]] = n
+    if ep.exists():
+        for line in ep.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                e = json.loads(line)
+                g.edges[(e["src"], e["type"], e["dst"], e["evidence"])] = e
+    return g
+
+
+def evidence_file(e: dict) -> str:
+    return e.get("evidence", "").rsplit(":", 1)[0]
+
+
+def _incremental(ts, summaries, paths, outdir, quiet) -> int:
+    """Genuine incremental: diff by hash, drop only what the changed files own, re-parse
+    only those files, recompute derived edges, GC newly-orphaned stubs."""
+    mp = KG / "manifest.json"
+    if not mp.exists() or not (KG / "nodes.jsonl").exists():
+        if not quiet:
+            print("INCREMENTAL: no prior graph -- falling back to full scan")
+        g, manifest = full_scan(ts, summaries)
+        write_graph(g, manifest, outdir)
+        return 0
+    man = json.loads(mp.read_text(encoding="utf-8"))
+    if man.get("schema_version") != SCHEMA_VERSION:
+        if not quiet:
+            print("INCREMENTAL: schema version changed -- full rebuild required")
+        g, manifest = full_scan(ts, summaries)
+        write_graph(g, manifest, outdir)
+        return 0
+
+    old = man["files"]
+    universe_list = collect_universe()
+    cur = set(universe_list)
+    cand = set(p for p in paths if not excluded(p)) if paths else (cur | set(old))
+
+    added, changed, removed = [], [], []
+    for rel in sorted(cand):
+        if rel not in cur:
+            if rel in old:
+                removed.append(rel)
+            continue
+        rec = old.get(rel)
+        if rec is None:
+            added.append(rel)
+        elif rec.get("sha256"):
+            if sha256_bytes(rel) != rec["sha256"]:
+                changed.append(rel)
+        else:
+            size, _ = stat_of(rel)
+            if size != rec.get("size"):
+                changed.append(rel)
+
+    touched = set(added) | set(changed) | set(removed)
+    if not touched:
+        if not quiet:
+            print("INCREMENTAL: no changes; graph untouched")
+        return 0
+
+    g = load_graph(outdir, ts)
+    tracked = set(p for p in git("ls-files").splitlines() if p)
+    pyidx = build_py_index(cur)
+    labels = dict(man.get("labels") or {})
+
+    # 1. drop every edge OWNED by a touched file (evidence line lives there), plus all
+    #    derived edges (recomputed wholesale below).
+    for key in list(g.edges):
+        e = g.edges[key]
+        if e["discovered_by"] in DERIVED_BY or evidence_file(e) in touched:
+            del g.edges[key]
+    # 2. drop the touched files' own nodes and any chapter-section nodes they own
+    for nid in list(g.nodes):
+        n = g.nodes[nid]
+        if nid in touched or (n.get("path") in touched and "#" in nid):
+            del g.nodes[nid]
+    # 3. cascade removals: edges pointing AT a deleted file
+    for rel in removed:
+        for key in list(g.edges):
+            if g.edges[key]["dst"] == rel or g.edges[key]["src"] == rel:
+                del g.edges[key]
+        old.pop(rel, None)
+        labels = {k: v for k, v in labels.items() if v != rel}
+    # 4. re-parse only the survivors among the touched set
+    reparsed = []
+    for rel in sorted(set(added) | set(changed)):
+        if rel.endswith(".tex"):
+            t = read_text(rel)
+            labels = {k: v for k, v in labels.items() if v != rel}
+            if t:
+                for m in TEX_LABEL_RE.finditer(t):
+                    labels.setdefault(m.group(1), rel)
+        rec, _ = parse_file(g, rel, cur, tracked, pyidx, labels, ts)
+        old[rel] = rec
+        reparsed.append(rel)
+
+    scan_registry(g, cur)
+    derived_edges(g)
+    apply_summaries(g, summaries)
+    gc = gc_stubs(g)
+
+    man["files"] = old
+    man["labels"] = labels
+    man["head"] = git("rev-parse", "HEAD").strip()
+    write_graph(g, man, outdir)
+    if not quiet:
+        print(f"INCREMENTAL: re-parsed {len(reparsed)} file(s) "
+              f"(added={len(added)} changed={len(changed)} removed={len(removed)}), "
+              f"gc'd {gc} orphan stub(s)")
+        for x in sorted(touched)[:40]:
+            print(f"  * {x}")
+        print(f"INCREMENTAL: {len(g.nodes)} nodes, {len(g.edges)} edges")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

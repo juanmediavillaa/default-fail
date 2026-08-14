@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh {{CRITERIA_DIR}}/stop-gate.sh",
+            "timeout": 60,
+            "statusMessage": "checking criteria contract"
+          }
+        ]
+      }
+    ]
+  }
+}

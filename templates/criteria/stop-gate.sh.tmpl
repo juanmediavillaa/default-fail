@@ -1,0 +1,210 @@
+#!/bin/sh
+# stop-gate.sh — the Stop hook for {{REPO_NAME}}. Blocks a turn from ENDING while the
+# lane's criteria are unproven.
+#
+# WHY THIS EXISTS. The pre-commit hook is the enforcement layer, but it only fires on a
+# commit. A lane that ends WITHOUT committing — the agent ran out of turn, decided it was
+# done, or simply stopped — passes through every mechanical check in the repo untouched.
+# That is the gap this closes, and it is the gap through which the two self-graded
+# failures in this repo's history escaped.
+#
+# CONTRACT WITH THE HARNESS
+#   exit 0  -> the turn may end.
+#   exit 2  -> BLOCKED; stderr is fed back to the agent as the reason.
+#   other   -> non-blocking error; the turn ends anyway. THIS IS THE FAIL-OPEN PATH and
+#              it is deliberate: a broken gate must never trap a session or lose work.
+#
+# THIS HOOK IS A STRONG DEFAULT, NOT AN INESCAPABLE GATE. The harness stops honouring a
+# Stop hook after a run of consecutive blocks (documented as 8). Design consequence: the
+# block message must always name the SPECIFIC unproven criterion and the exact command
+# that proves it, so the run makes progress instead of thrashing to the cap and giving up
+# silently. It escalates as the count climbs and points at the escape before the cap.
+#
+# IT DOES NOT WRITE TO THE WORKING TREE. Its only writes are the escape log and the block
+# counter, both under $(git rev-parse --git-dir)/{{STOP_STATE_SUBDIR}}/ — inside .git,
+# never staged, never committed, invisible to `git status`.
+#
+# ESCAPE HATCH (documented on purpose — an undocumented one gets invented by a frustrated
+# agent; a documented one leaves a trace):
+#     {{STOP_ESCAPE_VAR}}=1   allows the turn to end, and LOGS the use.
+set -u
+
+# Rendered values are quoted: an unquoted CRITERIA_DIR containing a space rendered
+# `CRIT_DIR_REL=my criteria`, which EXECUTES `criteria` as a command on every run.
+ESCAPE_VAR="{{STOP_ESCAPE_VAR}}"
+REQUIRE="{{STOP_REQUIRE_CRITERIA}}"
+VERIFY_CMD='{{STOP_VERIFY_CMD}}'
+VERIFY_TIMEOUT="{{STOP_VERIFY_TIMEOUT}}"
+CRIT_DIR_REL="{{CRITERIA_DIR}}"
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=$(CDPATH= cd -- "$SELF_DIR/.." && pwd)
+CHECK="$SELF_DIR/check.sh"
+LANES_DIR="$SELF_DIR/lanes"
+
+GITDIR=$(git rev-parse --git-dir 2>/dev/null || printf '%s' "$ROOT/.git")
+# Drive-letter forms are absolute too (Git for Windows prints C:/... in worktrees);
+# same predicate meaning as is_abs_path in doctor.sh / install.sh (P23).
+case "$GITDIR" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) GITDIR="$ROOT/$GITDIR" ;; esac
+STATE_DIR="$GITDIR/{{STOP_STATE_SUBDIR}}"
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf 'unknown-time'; }
+
+# Harness payload arrives on stdin as JSON. We only want session_id, and we want it
+# without a JSON parser, so: one grep. Absent or unparseable is fine.
+STDIN_JSON=''
+if [ ! -t 0 ]; then STDIN_JSON=$(cat 2>/dev/null || true); fi
+SESSION=$(printf '%s' "$STDIN_JSON" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+[ -n "$SESSION" ] || SESSION="${AGENT_SESSION_ID:-no-session}"
+
+# ── escape hatch ────────────────────────────────────────────────────────────────
+eval "ESCAPE_VAL=\${$ESCAPE_VAR:-}"
+case "$ESCAPE_VAL" in
+  1|yes|true|on|YES|TRUE|ON)
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s\t%s\t%s\t%s=%s\t%s\n' "$(now)" "$SESSION" "${AGENT_SESSION_ID:-<unregistered>}" \
+      "$ESCAPE_VAR" "$ESCAPE_VAL" "$(pwd)" >> "$STATE_DIR/escapes.log" 2>/dev/null || true
+    printf 'stop-gate: RELEASED by %s=%s. Logged to %s/escapes.log\n' \
+      "$ESCAPE_VAR" "$ESCAPE_VAL" "$STATE_DIR" >&2
+    exit 0 ;;
+esac
+
+# ── block counter (so the message can escalate before the harness overrides us) ──
+COUNT=0
+if [ -r "$STATE_DIR/counter" ]; then
+  _s=$(awk 'NR==1{print $1}' "$STATE_DIR/counter" 2>/dev/null || true)
+  _n=$(awk 'NR==1{print $2+0}' "$STATE_DIR/counter" 2>/dev/null || true)
+  [ "$_s" = "$SESSION" ] && COUNT=${_n:-0}
+fi
+
+release() {   # release <why>
+  if [ "$COUNT" -gt 0 ]; then rm -f "$STATE_DIR/counter" 2>/dev/null || true; fi
+  exit 0
+}
+
+block() {     # block <<'EOF' ... reason on stdin
+  COUNT=$((COUNT + 1))
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  printf '%s %s\n' "$SESSION" "$COUNT" > "$STATE_DIR/counter" 2>/dev/null || true
+  {
+    printf 'STOP-GATE: the turn cannot end yet (block %s; the harness stops honouring this hook at ~8).\n\n' "$COUNT"
+    cat
+    printf '\n'
+    if [ "$COUNT" -ge 3 ]; then
+      printf 'You have been blocked %s times for the same contract. Two legitimate ways forward:\n' "$COUNT"
+      printf '  1. PROVE it — open the artifact, cite file:line or run the command and paste its output\n'
+      printf '     into the evidence: field. Grade it with the %s subagent, which never saw your reasoning.\n' "{{EVALUATOR_NAME}}"
+      printf '  2. If this session is legitimately exploratory and proves nothing, release it explicitly:\n'
+      printf '        %s=1   (every use is logged to %s/escapes.log)\n' "$ESCAPE_VAR" "$STATE_DIR"
+      printf 'Do NOT invent a third way. Editing the criteria to say pass without evidence is the\n'
+      printf 'failure this gate exists to catch, and check.sh will reject it anyway.\n\n'
+    fi
+    printf -- '-> contract: %s/README.md   rules: {{RULES_DOC}}\n' "$CRIT_DIR_REL"
+  } >&2
+  exit 2
+}
+
+# ── 1. criteria ─────────────────────────────────────────────────────────────────
+[ -x "$CHECK" ] || [ -f "$CHECK" ] || {
+  printf 'stop-gate: %s is missing — gate cannot run, failing OPEN.\n' "$CHECK" >&2
+  exit 3
+}
+
+OPEN_FILES=0
+if [ -d "$LANES_DIR" ]; then
+  for f in "$LANES_DIR"/*.md; do
+    [ -e "$f" ] || continue
+    if ! grep -qiE '^[[:space:]]*state[[:space:]]*:[[:space:]]*closed' "$f" 2>/dev/null; then
+      OPEN_FILES=$((OPEN_FILES + 1))
+    fi
+  done
+fi
+
+CRIT_OUT=$(sh "$CHECK" check --quiet 2>&1); CRIT_RC=$?
+if [ "$CRIT_RC" -eq 1 ]; then
+  block <<EOF
+UNPROVEN CRITERIA — each of these is FALSE until evidence is cited:
+
+$(sh "$CHECK" list 2>/dev/null | awk '/FAIL/ { print; getline; print; }' | head -40)
+
+Evidence means one of: a repo-relative file:line, a \$ command WITH its output pasted
+under it, a hash, or a name=number measurement. "No problems found" is rejected by
+check.sh by name. A citation that does not resolve is rejected too.
+
+  \$ sh $CRIT_DIR_REL/check.sh list
+EOF
+elif [ "$CRIT_RC" -ne 0 ]; then
+  printf 'stop-gate: check.sh exited %s (internal error) — failing OPEN so no work is trapped:\n%s\n' \
+    "$CRIT_RC" "$CRIT_OUT" >&2
+  exit 3
+fi
+
+# ── 2. a registered lane must HAVE a contract ───────────────────────────────────
+case "$REQUIRE" in
+  session|dirty)
+    if [ -n "${AGENT_SESSION_ID:-}" ] && [ ! -f "$LANES_DIR/${AGENT_SESSION_ID}.md" ]; then
+      block <<EOF
+NO CRITERIA CONTRACT for the registered lane "${AGENT_SESSION_ID}".
+
+You exported AGENT_SESSION_ID, so you are running as a lane; a lane states in advance
+what must be true when it finishes, and proves it. There is no file at
+  $CRIT_DIR_REL/lanes/${AGENT_SESSION_ID}.md
+
+  \$ sh $CRIT_DIR_REL/check.sh new ${AGENT_SESSION_ID} "<what this lane must achieve>"
+
+Write one criterion per thing a reader would otherwise have to take on trust.
+EOF
+    fi
+    ;;
+esac
+
+if [ "$REQUIRE" = dirty ] && [ "$OPEN_FILES" -eq 0 ]; then
+  if ! git -C "$ROOT" diff --quiet HEAD 2>/dev/null; then
+    block <<EOF
+UNCOMMITTED CHANGES AND NO CRITERIA CONTRACT.
+
+Tracked files are modified but no open contract states what those changes must satisfy.
+
+  \$ sh $CRIT_DIR_REL/check.sh new <lane-id> "<what this change must achieve>"
+EOF
+  fi
+fi
+
+if [ "$REQUIRE" = always ] && [ "$OPEN_FILES" -eq 0 ]; then
+  block <<EOF
+NO OPEN CRITERIA CONTRACT (STOP_REQUIRE_CRITERIA=always).
+
+  \$ sh $CRIT_DIR_REL/check.sh new <lane-id> "<what this session must achieve>"
+EOF
+fi
+
+# ── 3. the repo's own verification ──────────────────────────────────────────────
+# Kept deliberately CHEAP. A Stop hook runs at the end of every turn; a slow one is a
+# hook people disable. Anything expensive belongs in a criterion, proven once, with its
+# output cited as evidence — that is what the evidence field is FOR.
+if [ -n "$VERIFY_CMD" ]; then
+  if command -v timeout >/dev/null 2>&1; then
+    VOUT=$(cd "$ROOT" && timeout "$VERIFY_TIMEOUT" sh -c "$VERIFY_CMD" 2>&1); VRC=$?
+  else
+    VOUT=$(cd "$ROOT" && sh -c "$VERIFY_CMD" 2>&1); VRC=$?
+  fi
+  if [ "$VRC" -eq 124 ]; then
+    block <<EOF
+REPO VERIFICATION TIMED OUT after ${VERIFY_TIMEOUT}s:
+  \$ $VERIFY_CMD
+
+A Stop hook must be fast. Either make this command cheaper, or move it out of the hook
+(STOP_VERIFY_CMD in the blueprint config) and into a criterion whose evidence is its
+output — run once, cited, not re-run at every turn boundary.
+EOF
+  elif [ "$VRC" -ne 0 ]; then
+    block <<EOF
+REPO VERIFICATION FAILED (exit $VRC):
+  \$ $VERIFY_CMD
+
+$(printf '%s' "$VOUT" | head -30)
+EOF
+  fi
+fi
+
+release

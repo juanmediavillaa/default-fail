@@ -1,0 +1,341 @@
+#!/bin/sh
+# check.sh — the default-FAIL criteria checker for {{REPO_NAME}}.
+#
+#   sh {{CRITERIA_DIR}}/check.sh check [--all] [--file F] [--id ID] [--no-citations] [--quiet]
+#   sh {{CRITERIA_DIR}}/check.sh list  [--all]
+#   sh {{CRITERIA_DIR}}/check.sh new <lane-id> [task text...]
+#   sh {{CRITERIA_DIR}}/check.sh close <lane-id>
+#   sh {{CRITERIA_DIR}}/check.sh brief <lane-id>   # evidence-blind brief for the grader
+#
+# THE CONTRACT: every criterion starts FALSE. Nothing flips to PASS without cited
+# evidence — a file:line, a command and its output, a hash, or a computed number.
+# "No problems found" is not evidence and leaves the criterion FAIL.
+#
+# `check` exits 0 only when every criterion in every OPEN lane file is proven.
+# Exit 1 = something is unproven. Exit 2 = usage or internal error.
+#
+# WHY THIS EXISTS. An agent that grades its own work grades it leniently. In this
+# repo's own history a summary claiming one number survived two self-reviewed passes
+# against a file stating a different number twice, and a claim-checker returned `ok`
+# on the exact fabrication it was built to catch. Both were caught by accident. A
+# criterion that defaults to PASS is that accident waiting to repeat: the default is
+# what you get when nobody looks.
+#
+# Zero dependencies: POSIX sh + awk. No python, no yq. Same reason install.sh has none.
+set -u
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+LANES_DIR="$SELF_DIR/lanes"
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=$(CDPATH= cd -- "$SELF_DIR/.." && pwd)
+
+STRICT_CITATIONS={{CRITERIA_STRICT_CITATIONS}}
+
+RED=''; GRN=''; YEL=''; RST=''
+# printf '\033' supplies the real ESC byte — the earlier literal '[31m' strings had
+# no ESC at all and printed as bracket garbage on a TTY.
+if [ -t 2 ]; then _E=$(printf '\033'); RED="${_E}[31m"; GRN="${_E}[32m"; YEL="${_E}[33m"; RST="${_E}[0m"; fi
+
+usage() { sed -n '2,21p' "$0"; exit 2; }
+
+# ── the parser/validator ────────────────────────────────────────────────────────
+# Emits one TSV record per criterion:  FILE \t ID \t VERDICT \t REASON \t STATEMENT
+# VERDICT is PASS or FAIL. FAIL always carries a reason naming what is missing.
+AWK_CHECK='
+function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+
+# Is this evidence a CITATION, or merely an assertion?
+# Accepted shapes, any one is enough:
+#   (a) repo-relative file:line          .kg/claims.py:42
+#   (b) a command line ("$ ...") WITH at least one output line after it
+#   (c) a hash / digest                  397252aed5988c16
+#   (d) a named measurement              precision = 0.8929   |   orphan_rate: 0.118
+function ev_shape(e,   n, i, L, lines, sawcmd, sawout, ok) {
+  n = split(e, lines, "\n"); sawcmd = 0; sawout = 0; ok = 0
+  for (i = 1; i <= n; i++) {
+    L = trim(lines[i])
+    if (L == "") continue
+    if (substr(L, 1, 2) == "$ ") { sawcmd = 1; continue }
+    if (sawcmd) sawout = 1
+  }
+  if (e ~ /[A-Za-z0-9_.\/~-]+\.[A-Za-z0-9]+:[0-9]+/) ok = 1
+  if (sawcmd && sawout) ok = 1
+  if (e ~ /[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/) ok = 1
+  if (e ~ /[A-Za-z_][A-Za-z0-9_.]*[ \t]*[=:][ \t]*-?[0-9]+(\.[0-9]+)?/) ok = 1
+  return ok
+}
+
+# The specific phrases that are NOT evidence. Listed so the failure message can say
+# WHY rather than just "malformed" -- an agent that is told the shape it needs fixes
+# it; an agent told "invalid" writes something else invalid.
+function assertion_only(e,   t) {
+  t = tolower(e)
+  gsub(/[ \t\n]+/, " ", t); t = trim(t)
+  if (t == "") return 1
+  if (t ~ /^(no (problems?|issues?|errors?) (found|detected)|looks? (correct|good|fine)|verified|checked|self-reviewed|reviewed|n\/a|none|obvious|trivially true|by inspection|as expected|passed?|ok|done|yes|true)[.!]?$/) return 1
+  return 0
+}
+
+# Every file:line citation must RESOLVE. A fabricated citation is worse than none:
+# it looks like proof. URLs are stripped first so https://x/y.html:12 is not read as
+# a path. Absolute paths are shape-checked but not resolved (they may be scratch).
+function citations_ok(e, root,   rest, tok, p, ln, i, full, n, l, bad) {
+  bad = ""
+  rest = e
+  gsub(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^ \t\n]+/, " ", rest)
+  while (match(rest, /[A-Za-z0-9_.\/~-]+\.[A-Za-z0-9]+:[0-9]+/)) {
+    tok = substr(rest, RSTART, RLENGTH)
+    rest = substr(rest, RSTART + RLENGTH)
+    i = length(tok)
+    while (i > 0 && substr(tok, i, 1) != ":") i--
+    p = substr(tok, 1, i - 1); ln = substr(tok, i + 1) + 0
+    if (substr(p, 1, 1) == "/" || substr(p, 1, 1) == "~") continue
+    full = root "/" p
+    n = 0
+    # sep is assigned separately because `bad (expr)` — identifier, space, paren —
+    # is parsed by BusyBox awk as a call to an undefined function and aborts the
+    # whole program, which turned into NFAIL=0 and a fail-OPEN "ALL PROVEN".
+    if ((getline l < full) < 0) { close(full); sep = (bad == "") ? "" : ", "; bad = bad sep tok " (no such file)"; continue }
+    n = 1
+    while ((getline l < full) > 0) n++
+    close(full)
+    if (ln > n) { sep = (bad == "") ? "" : ", "; bad = bad sep tok " (file has " n " lines)" }
+  }
+  return bad
+}
+
+# NOTE: this prints cfile, NOT FILENAME. finish() is called at FNR==1 of the NEXT file to
+# flush the previous file last criterion, and by then awk has already advanced FILENAME --
+# so every file last criterion was reported under the following file name. cfile is
+# captured when the block opens.
+function finish(   why, cit) {
+  if (!started) return
+  started = 0
+  if (id == "") id = "<unnamed@" NR ">"
+  why = ""
+  if (statement == "")                       why = "no statement"
+  else if (tolower(status) != "pass")         why = "status is \"" (status == "" ? "<unset>" : status) "\" (default is fail)"
+  else if (trim(evidence) == "")              why = "status says pass but evidence is EMPTY"
+  else if (assertion_only(evidence))          why = "evidence is an assertion, not a citation: \"" trim(evidence) "\""
+  else if (!ev_shape(evidence))               why = "evidence cites nothing checkable (need file:line, a $ command WITH its output, a hash, or name=number)"
+  else if (trim(verified_by) == "")           why = "no verified_by (who or what checked it)"
+  else if (trim(ts) == "")                    why = "no timestamp"
+  else if (strict) {
+    cit = citations_ok(evidence, root)
+    if (cit != "") why = "citation does not resolve: " cit
+  }
+  printf "%s\t%s\t%s\t%s\t%s\n", cfile, id, (why == "" ? "PASS" : "FAIL"), why, statement
+}
+
+BEGIN { started = 0; state = "open" }
+
+# FIRST rule, before anything matches: strip a trailing CR. A CRLF lane file made
+# the $-anchored [criterion] opener match NOTHING, so zero criteria parsed and the
+# default-FAIL checker reported "ALL PROVEN: 0 criteria" — failing OPEN on exactly
+# the files a Windows editor produces. Proof P26 pins this.
+{ sub(/\r$/, "") }
+
+FNR == 1 { if (started) finish(); started = 0; state = "open"; skipfile = 0 }
+
+# header: state: open|closed
+!started && /^[ \t]*state[ \t]*:/ {
+  v = $0; sub(/^[ \t]*state[ \t]*:[ \t]*/, "", v); state = tolower(trim(v))
+  if (state == "closed" && !all) { skipfile = 1 }
+  next
+}
+skipfile { next }
+
+/^[ \t]*\[criterion\][ \t]*$/ {
+  if (started) finish()
+  started = 1; cfile = FILENAME; id = ""; statement = ""; status = ""; evidence = ""; verified_by = ""; ts = ""; cur = ""
+  next
+}
+
+started && /^[ \t][ \t]/ && cur != "" {
+  L = $0; sub(/^[ \t]+/, "", L)
+  if (cur == "evidence")   evidence   = evidence "\n" L
+  if (cur == "statement")  statement  = statement " " L
+  if (cur == "verified_by") verified_by = verified_by " " L
+  next
+}
+
+started && /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*:/ {
+  k = $0; sub(/[ \t]*:.*$/, "", k); k = tolower(trim(k))
+  v = $0; sub(/^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*/, "", v)
+  cur = k
+  if (k == "id")               id = trim(v)
+  else if (k == "statement")   statement = trim(v)
+  else if (k == "status")      status = tolower(trim(v))
+  else if (k == "evidence")    evidence = v
+  else if (k == "verified_by") verified_by = trim(v)
+  else if (k == "timestamp")   ts = trim(v)
+  else cur = ""
+  next
+}
+
+END { if (started) finish() }
+'
+
+# ── subcommands ─────────────────────────────────────────────────────────────────
+CMD=${1:-check}; [ $# -gt 0 ] && shift
+
+ALL=0; QUIET=0; ONEFILE=""; ONEID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --all)          ALL=1; shift ;;
+    --quiet|-q)     QUIET=1; shift ;;
+    --file)         ONEFILE="${2:?--file needs a path}"; shift 2 ;;
+    --id)           ONEID="${2:?--id needs a criterion id}"; shift 2 ;;
+    --no-citations) STRICT_CITATIONS=no; shift ;;
+    --citations)    STRICT_CITATIONS=yes; shift ;;
+    -h|--help)      usage ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+files() {
+  if [ -n "$ONEFILE" ]; then
+    [ -f "$ONEFILE" ] || { printf '%scheck.sh: no such criteria file: %s%s\n' "$RED" "$ONEFILE" "$RST" >&2; exit 2; }
+    printf '%s\n' "$ONEFILE"; return
+  fi
+  [ -d "$LANES_DIR" ] || return 0
+  for f in "$LANES_DIR"/*.md; do [ -e "$f" ] && printf '%s\n' "$f"; done
+}
+
+run_awk() {
+  _strict=0; [ "$STRICT_CITATIONS" = "yes" ] && _strict=1
+  # shellcheck disable=SC2086
+  awk -v all="$ALL" -v strict="$_strict" -v root="$ROOT" "$AWK_CHECK" "$@"
+}
+
+case "$CMD" in
+  check|list)
+    # Split the newline-separated file list on NEWLINES ONLY. Default IFS split a
+    # ".../space test/..." checkout into two non-files, awk died opening the first
+    # half, and the empty result read as "ALL PROVEN" — another fail-open, P27.
+    _OLDIFS=$IFS; IFS='
+'
+    set -- $(files)
+    IFS=$_OLDIFS
+    if [ $# -eq 0 ]; then
+      [ "$QUIET" -eq 1 ] || printf '%scheck.sh: no criteria files in %s%s\n' "$YEL" "$LANES_DIR" "$RST" >&2
+      exit 0
+    fi
+    OUT=$(run_awk "$@")
+    [ -n "$ONEID" ] && OUT=$(printf '%s\n' "$OUT" | awk -F'\t' -v i="$ONEID" '$2==i')
+    NPASS=$(printf '%s' "$OUT" | awk -F'\t' '$3=="PASS"' | grep -c . || true)
+    NFAIL=$(printf '%s' "$OUT" | awk -F'\t' '$3=="FAIL"' | grep -c . || true)
+    if [ "$CMD" = list ] || [ "$QUIET" -eq 0 ]; then
+      printf '%s\n' "$OUT" | awk -F'\t' -v g="$GRN" -v r="$RED" -v z="$RST" '
+        NF < 3 { next }
+        {
+          f = $1; sub(/^.*\//, "", f); sub(/\.md$/, "", f)
+          if ($3 == "PASS") printf "  %sPASS%s  %-28s %s\n", g, z, $2, f
+          else              printf "  %sFAIL%s  %-28s %s\n         -> %s\n", r, z, $2, f, $4
+        }'
+    fi
+    if [ "$CMD" = list ]; then exit 0; fi
+    if [ "${NFAIL:-0}" -gt 0 ]; then
+      [ "$QUIET" -eq 1 ] || printf '%sUNPROVEN: %s of %s criteria%s\n' "$RED" "$NFAIL" "$((NPASS + NFAIL))" "$RST" >&2
+      exit 1
+    fi
+    [ "$QUIET" -eq 1 ] || printf '%sALL PROVEN: %s criteria, every one with cited evidence%s\n' "$GRN" "$NPASS" "$RST"
+    exit 0
+    ;;
+
+  new)
+    ID=${1:?usage: check.sh new <lane-id> [task text]}; shift
+    TASK="$*"
+    mkdir -p "$LANES_DIR"
+    F="$LANES_DIR/$ID.md"
+    [ -e "$F" ] && { printf 'check.sh: %s already exists\n' "$F" >&2; exit 2; }
+    cat > "$F" <<CRITEOF
+# criteria: $ID
+state: open
+task: ${TASK:-<what this lane is for>}
+
+Every criterion below starts FAIL. Nothing flips to PASS without cited evidence:
+a file:line, a \$ command WITH its output, a hash, or a name=number measurement.
+"No problems found" is not evidence. See {{CRITERIA_DIR}}/README.md.
+
+[criterion]
+id: replace-me
+statement: <the thing that must be true, stated so it can be falsified>
+status: fail
+evidence:
+verified_by:
+timestamp:
+CRITEOF
+    printf 'wrote %s\n' "$F"
+    exit 0
+    ;;
+
+  close)
+    ID=${1:?usage: check.sh close <lane-id>}
+    F="$LANES_DIR/$ID.md"
+    [ -f "$F" ] || { printf 'check.sh: no such lane file: %s\n' "$F" >&2; exit 2; }
+    ONEFILE="$F"; ALL=1
+    if ! OUT=$(run_awk "$F") || printf '%s\n' "$OUT" | awk -F'\t' '$3=="FAIL"' | grep -q .; then
+      printf '%sREFUSED: %s still has unproven criteria — a lane does not close on an unproven contract.%s\n' "$RED" "$ID" "$RST" >&2
+      printf '%s\n' "$OUT" | awk -F'\t' '$3=="FAIL" { printf "  FAIL  %s\n         -> %s\n", $2, $4 }' >&2
+      exit 1
+    fi
+    T="$F.tmp.$$"
+    awk '{ if ($0 ~ /^[ \t]*state[ \t]*:/ && !done) { print "state: closed"; done = 1 } else print }' "$F" > "$T" && mv "$T" "$F"
+    printf '%sclosed %s%s\n' "$GRN" "$ID" "$RST"
+    exit 0
+    ;;
+
+  brief)
+    # Print what the GRADER is allowed to see, and nothing else.
+    #
+    # WHY. Handing the evaluator the lane file hands it the author's `status: pass`, the
+    # author's `evidence:` and the author's `verified_by:` — the conclusion, the argument
+    # for the conclusion, and the name of whoever already signed off — before it has read
+    # a line of the work. H01's own manual instructions name the resulting failure: "the
+    # usual cause is a dispatch that leaked the author's reasoning into its context."
+    # FINDINGS.md §3 is a recorded instance: an evaluator quoted the author's proof
+    # document back at him instead of checking it. SHADE-Arena measured the general shape
+    # — a monitor's detection collapses when the subject holds context the monitor cannot
+    # see, and the asymmetry here runs the wrong way (PRIOR_ART.md §1, §5.1).
+    #
+    # So: the statement of what must be true, and the id to report against. No status, no
+    # evidence, no verified_by, no timestamp, and no prose from the rest of the file —
+    # emitted by allow-list, never by deleting known-bad lines, because a redactor that
+    # works by deletion leaks every field nobody thought of. Multi-line values are dropped
+    # with their key: continuation lines belong to the last key seen, and only `statement`
+    # is allowed to continue. Proof P28.
+    ID=${1:?usage: check.sh brief <lane-id>}
+    F="$LANES_DIR/$ID.md"
+    [ -f "$F" ] || { printf 'check.sh: no such lane file: %s\n' "$F" >&2; exit 2; }
+    printf 'GRADING BRIEF — lane %s\n' "$ID"
+    printf '\n'
+    printf 'You are grading work you did not produce. Below is what the work was required\n'
+    printf 'to make true. You have NOT been shown whether anyone thinks it succeeded, what\n'
+    printf 'evidence was offered, or who signed it off — that is deliberate, and asking for\n'
+    printf 'it defeats the purpose of dispatching you.\n'
+    printf '\n'
+    printf 'For each criterion below, go and read the repository yourself, then report\n'
+    printf 'PASS or FAIL against the id, citing the file:line you read. If you cannot find\n'
+    printf 'evidence either way, that is FAIL — the default is FAIL and it stays FAIL.\n'
+    printf '\n'
+    awk '
+      { sub(/\r$/, "") }
+      /^[ \t]*\[criterion\][ \t]*$/ { incrit = 1; cont = 0; print ""; next }
+      incrit && /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*:/ {
+        k = $0; sub(/^[ \t]*/, "", k); sub(/[ \t]*:.*$/, "", k); k = tolower(k)
+        v = $0; sub(/^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*/, "", v)
+        if (k == "id")             { printf "  id: %s\n", v; cont = 0; n++ }
+        else if (k == "statement") { printf "  must be true: %s\n", v; cont = 1 }
+        else                       { cont = 0 }
+        next
+      }
+      incrit && cont && $0 !~ /^[ \t]*$/ { printf "    %s\n", $0; next }
+      { next }
+      END { if (n == 0) { print "  (no criteria in this lane file)" } }
+    ' "$F"
+    exit 0
+    ;;
+
+  *) usage ;;
+esac

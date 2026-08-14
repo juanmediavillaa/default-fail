@@ -1,0 +1,51 @@
+#!/bin/sh
+# prepare-commit-msg — the --amend guard.
+#
+# WHY HERE AND NOT IN pre-commit: a pre-commit hook receives no arguments and git
+# exposes no environment variable telling it an amend is in progress, so pre-commit
+# genuinely CANNOT distinguish `git commit --amend` from `git commit`. This hook can:
+# git passes it $2 = "commit" and $3 = the source SHA when the message is reused. When
+# that SHA is HEAD, the operation is an amend. That is git's own signal, not a guess.
+#
+# Rule 2 of {{RULES_DOC}}: never --amend. New commits only.
+# Bypass is `--no-verify`. If you are reaching for it, stop and ask a human instead.
+
+set -u
+
+SOURCE="${2:-}"
+SHA="${3:-}"
+
+[ "$SOURCE" = "commit" ] || exit 0
+[ -n "$SHA" ] || exit 0
+
+HEAD_SHA=$(git rev-parse -q --verify HEAD 2>/dev/null) || exit 0
+ARG_SHA=$(git rev-parse -q --verify "$SHA" 2>/dev/null) || exit 0
+
+# `git commit -c/-C <other-sha>` also lands here; only HEAD means --amend.
+[ "$ARG_SHA" = "$HEAD_SHA" ] || exit 0
+
+RED=''; RST=''
+# printf '\033' supplies the real ESC byte; the literal '[31m' had none.
+if [ -t 2 ]; then _E=$(printf '\033'); RED="${_E}[31m"; RST="${_E}[0m"; fi
+
+printf '%s\n' "${RED}BLOCKED (prepare-commit-msg): this is a \`git commit --amend\`.${RST}" >&2
+printf '%s\n' "  HEAD $(git log -1 --format='%h %s' HEAD 2>/dev/null)" >&2
+printf '%s\n' "  Rule 2: NEVER amend. New commits only. ({{RULES_DOC}})" >&2
+
+# The incident case: amending something already published rewrites shared history.
+REMOTE_REFS=$(git branch -r --contains HEAD 2>/dev/null | sed 's/^[ *]*//' | tr '\n' ' ')
+if [ -n "${REMOTE_REFS# }" ] && [ -n "$(printf '%s' "$REMOTE_REFS" | tr -d ' ')" ]; then
+  printf '%s\n' "  ${RED}HEAD IS ALREADY PUSHED${RST} — reachable from: $REMOTE_REFS" >&2
+  printf '%s\n' "  Amending it is exactly the {{AMEND_INCIDENT_REF}} incident. Refusing." >&2
+fi
+
+# Secondary signal, kept deliberately and reported honestly: in THIS repo every commit
+# is authored by the same identity as git config user.*, so this never fires here. It
+# only helps on a checkout where agents commit under distinct identities.
+HEAD_AUTHOR=$(git log -1 --format='%ae' HEAD 2>/dev/null)
+ME_AUTHOR=$(git config user.email 2>/dev/null)
+if [ -n "$HEAD_AUTHOR" ] && [ -n "$ME_AUTHOR" ] && [ "$HEAD_AUTHOR" != "$ME_AUTHOR" ]; then
+  printf '%s\n' "  Additionally: HEAD was authored by <$HEAD_AUTHOR>, you are <$ME_AUTHOR>." >&2
+fi
+
+exit 1

@@ -1,0 +1,209 @@
+# example.config.yml — every project-specific value the system needs.
+#
+# ─────────────────────────────────────────────────────────────────────────────────
+#  THIS IS AN EXAMPLE. Every value below describes a FICTIONAL project called
+#  "meridian-tides" — a tide-prediction service that does not exist. The values are
+#  here to show the SHAPE of each key, not to be used.
+#
+#  Copy it, then replace every value:
+#      cp example.config.yml myrepo.config.yml
+#
+#  install.sh refuses to run if REPO_NAME is still "meridian-tides" in a repo whose
+#  directory is named something else. That guard exists because copying an example
+#  config unchanged is the most damaging thing you can do with this installer: you
+#  get a system that enforces boundaries belonging to someone else's repository,
+#  and it is trusted precisely because it is installed.
+# ─────────────────────────────────────────────────────────────────────────────────
+#
+# Parser note: install.sh uses a deliberately dumb `key: value` reader (grep/sed). Keep the
+# format flat, one key per line, values unquoted or double-quoted. No anchors, no nesting
+# beyond the single level shown, no multi-line strings. This is so install.sh has zero
+# dependencies — no PyYAML, no yq. See LIMITS.md.
+
+# ── identity ────────────────────────────────────────────────────────────────────
+# REPO_NAME is cosmetic (used in generated prose). The repo root is resolved at install
+# time from `git rev-parse --show-toplevel`, never from this file — a hardcoded root
+# is the single most common reason a config stops working on a second machine.
+REPO_NAME: meridian-tides
+
+# ── lanes ───────────────────────────────────────────────────────────────────────
+# A "lane" is a top-level directory. One commit may touch exactly one lane. Files at
+# the repo root form the synthetic lane <root>. THE MECHANISM IS UNIVERSAL — the lane
+# NAMES below belong to the fictional example and must be replaced with yours.
+#
+# You do NOT need to enumerate lanes for the hook to work (it derives the lane from the
+# first path component of each staged file). This list is used only for generated docs
+# and for install.sh's sanity check that your named directories exist.
+LANES: harvest transform service handbook fixtures scripts
+
+# Does the ONE-LANE-PER-COMMIT span check ship at all?  yes | no   (--no-lanes)
+#
+# Set it to `no` when ADOPT.md §4.1's measurement says the rule does not fit — above
+# roughly 20% of non-merge commits already spanning 2+ top-level directories. Measured
+# examples: pallets/click 42%, psf/requests 24%, vuejs/core 28% — all three would reject
+# work those projects consider routine, and an agent that hits a hook it believes is
+# wrong reaches for --no-verify, which disables the secret refusal too.
+#
+# `no` turns off the SPAN check ONLY. Secret refusal, the amend ban, bulk-output
+# exclusion and the registry mutex stay armed, and lane OWNERSHIP is still enforced —
+# you still cannot commit into another session's claimed lane. Proof P30.
+LANE_RULE_ENABLED: yes
+
+# The lane whose prose is edited serially — only one agent at a time, because prose
+# edits collide semantically even on different lines and no hook can detect that.
+# Set to the empty string if your repo has no such lane.
+SERIAL_LANE: handbook
+
+# ── the registry ────────────────────────────────────────────────────────────────
+# The machine-read table of live agent lanes. The pre-commit hook parses it on every
+# commit. Path is repo-relative.
+REGISTRY_PATH: handbook/AGENT_LANES.md
+
+# Where the rules live. Quoted in every hook rejection message, so agents can find the
+# rule they just broke.
+RULES_DOC: handbook/LANE_RULES.md
+PLAYBOOK_PATH: handbook/RUNBOOK.md
+
+# ── bulk-output exclusion ───────────────────────────────────────────────────────
+# The lane that holds regenerated bulk output which must NOT be committed wholesale.
+# Empty string disables the whole check.
+BULK_LANE: fixtures
+
+# Within BULK_LANE, these shapes ARE allowed through. The example permits a dataset's
+# written record (a specification committed *before* its numbers are read) but not the
+# regenerated data itself.
+# Format: awk-style regexes, one per line in the block, anchored on the staged path.
+BULK_ALLOW_MD: ^fixtures/[^/]+/[^/]+\.md$
+BULK_ALLOW_LOGS: ^fixtures/[^/]+/logs/[^/]+\.json$
+
+# Paths ALWAYS blocked, record-shaped or not, tested before the allowlist so they win.
+# Space-separated substrings. Empty string disables.
+ALWAYS_BLOCK: nightly_gauge_dump
+
+# A directory whose DELETIONS must never be committed (the example: a frozen release
+# snapshot). Empty string disables.
+PROTECTED_FROM_DELETION: frozen_release/
+
+# ── secrets ─────────────────────────────────────────────────────────────────────
+# Filename patterns refused in every lane, unconditionally. These are near-universal;
+# add project-specific ones rather than removing any. Format: awk regex alternatives.
+SECRET_PATTERNS: \.env$ \.env\. \.key$ \.pem$ \.p12$ \.pfx$ id_rsa id_ed25519 credential credentials secret \.netrc$ \.htpasswd$
+
+# ── the incident that justifies the amend ban ───────────────────────────────────
+# A rule with its incident attached survives contact with a new user; a rule without
+# one gets deleted the first time it is inconvenient. Put YOUR incident here, or the
+# generic text if you have not had one yet (you will).
+#
+# The text below is the FICTIONAL example's incident. Replace it with yours — a rule
+# citing someone else's incident is a rule nobody believes.
+AMEND_INCIDENT_REF: 0000000
+AMEND_INCIDENT_TEXT: "EXAMPLE — replace with your own incident. An agent ran `git commit --amend` on a commit that had already been pushed. The local branch and the remote diverged; the only ways forward were a force-push or an unpick. Recovered without data loss. It should never have been possible."
+
+# ── knowledge graph (optional layer) ────────────────────────────────────────────
+# Set KG_ENABLED to "no" to install the lane/hook/registry system WITHOUT the graph.
+KG_ENABLED: yes
+KG_DIR: .kg
+
+# Top-level directories the graph's path-literal extractor recognises. THIS IS THE
+# MOST PROJECT-SPECIFIC LINE IN THE SCANNER: it is how a string in source code is
+# recognised as a repo path. Replace with your own top-level directories.
+KG_PATH_ROOTS: harvest transform service handbook fixtures scripts
+
+# Directories/extensions never opened, only stat'd. The defaults are safe for any repo;
+# add your own bulk data roots.
+KG_NEVER_OPEN_DIRS: fixtures/raw/ fixtures/archive/
+KG_EXCLUDE: __pycache__/ .venv/ .claude/ node_modules/
+
+# Absolute paths on OTHER machines (a collector server, a NAS). Referenced in code but
+# never present locally; the graph records them as remote stubs rather than dangling.
+# Space-separated. Empty string disables.
+# Example shape only. Yours might look like:
+#   KG_REMOTE_ROOTS: /mnt/bulk_volume/ /home/collector/
+KG_REMOTE_ROOTS:
+
+# ══ verification layer ══════════════════════════════════════════════════════════
+# The three mechanisms this project is named for. All three exist for one reason: an
+# agent that grades its own work grades it leniently. See ARCHITECTURE.md §8-§10.
+
+# ── U1: the fresh-context evaluator ─────────────────────────────────────────────
+# A subagent that grades work it did not produce, from a context that never saw the
+# reasoning behind it. Installed as a harness subagent definition.
+EVALUATOR_ENABLED: yes
+EVALUATOR_NAME: evaluator
+AGENTS_DIR: .claude/agents
+SETTINGS_PATH: .claude/settings.json
+
+# READ-ONLY, AND THIS IS THE LOAD-BEARING LINE. Adding Write, Edit or Bash here does
+# not "make it more useful" — it re-creates the failure the evaluator exists to remove,
+# because an evaluator that can fix things is grading its own work from the second fix
+# onward. install.sh has a verify check that FAILS if a write-capable tool appears here.
+EVALUATOR_TOOLS: Read, Grep, Glob
+
+# Verdict-bearing work: the tier that catches a brief that is itself wrong.
+EVALUATOR_MODEL: opus
+
+# ── U2: default-FAIL criteria contracts ─────────────────────────────────────────
+# One contract file per lane. Every criterion starts FALSE; nothing flips to PASS
+# without cited evidence. CRITERIA_DIR is a top-level directory, so criteria commits
+# form their own lane — same shape as the registry and the graph.
+CRITERIA_ENABLED: yes
+CRITERIA_DIR: .criteria
+
+# Resolve every file:line citation (file exists, is at least that long). A fabricated
+# citation is worse than a missing one because it reads as proof. Set to "no" only if
+# your evidence routinely cites paths outside the repo.
+CRITERIA_STRICT_CITATIONS: yes
+
+# ── U3: the Stop hook ───────────────────────────────────────────────────────────
+# Blocks a turn from ENDING while criteria are unproven. Closes the gap that the
+# pre-commit hook never fires on a lane that ends without committing.
+STOP_HOOK_ENABLED: yes
+
+# never   — block only when an OPEN contract has unproven criteria
+# session — the above, plus: a lane with AGENT_SESSION_ID exported must HAVE a contract
+# dirty   — the above, plus: modified tracked files with no open contract at all
+#           (costs one `git diff --quiet HEAD` per turn boundary; on a slow mount that
+#            call has been measured at 5.8 s, which is why it is not the default)
+# always  — the above, plus: any session with no open contract
+STOP_REQUIRE_CRITERIA: session
+
+# The repo's own verification, run at every turn boundary. KEEP IT CHEAP — a Stop hook
+# that takes a minute is a Stop hook people disable. An expensive check belongs in a
+# criterion, run once, with its output cited as evidence. What belongs here instead is
+# the check whose failure would silently disable everything else: does the enforcement
+# layer still parse.
+# Note: single quotes cannot appear in this value (it is embedded in a sh single-quoted
+# string). Use a script path if you need them.
+STOP_VERIFY_CMD: sh -n .githooks/pre-commit && sh -n setup-hooks.sh
+STOP_VERIFY_TIMEOUT: 20
+
+# The documented escape for legitimately exploratory sessions. Every use is logged.
+# An undocumented escape gets invented by a frustrated agent; a documented one leaves
+# a trace you can grep.
+STOP_ESCAPE_VAR: AGENT_GATE_OFF
+
+# The env var a HUMAN sets to commit by hand when AGENT_SESSION_ID is unset and the staged
+# paths overlap a live registry row. That case is a REFUSAL, not a warning — it used to be a
+# warning, and the commit went through (LIMITS.md, D29). Every use is logged next to the Stop
+# hook's escapes, in .git/<STOP_STATE_SUBDIR>/escapes.log.
+#
+# Must not be AGENT_SESSION_ID, and install.sh refuses if you try: an escape that is the same
+# variable as the thing it escapes is not an escape.
+REGISTRY_ESCAPE_VAR: HUMAN_COMMIT
+
+# Where the hook keeps its escape log and block counter: inside $(git rev-parse
+# --git-dir)/<this>, i.e. under .git/ — never staged, never committed, invisible to
+# `git status`. The hook does not write to the working tree.
+STOP_STATE_SUBDIR: agent-gate
+
+# Repos routinely gitignore .claude/. An installed gate that is not committed is a gate
+# exactly one machine has. When "yes", install.sh appends a marked un-ignore chain to
+# .gitignore for the files it installed there.
+GITIGNORE_UNIGNORE: yes
+
+# ── agent model tiers ───────────────────────────────────────────────────────────
+# Sub-agents should never silently inherit the orchestrator's tier — set it explicitly
+# on every dispatch. Names are provider-specific.
+TIER_CHEAP: haiku
+TIER_STANDARD: sonnet
+TIER_VERDICT: opus

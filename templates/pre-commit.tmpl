@@ -1,0 +1,277 @@
+#!/bin/sh
+# pre-commit — concurrency safety layer for the shared {{REPO_NAME}} checkout.
+# See {{RULES_DOC}}. Wired via: git config core.hooksPath .githooks
+#
+# Refuses a commit when the STAGED SET:
+#   (a) contains an EXCLUDED path (results/, {{PROTECTED_FROM_DELETION}} deletions, ...)
+#   (b) contains a secret-shaped file (*.env, *.key, ...) — always, no exception
+#   (c) spans more than ONE top-level lane
+#   (d) collides with a LIVE lane in {{REGISTRY_PATH}} owned by another session
+#
+# Multiple files inside ONE lane are fine — the test is "excluded present" or
+# "spans lanes", never "more than one file".
+#
+# FAST BY CONSTRUCTION: on a Windows drvfs mount (/mnt/c under WSL) `git status` is slow.
+# We use one `git diff --cached --name-only` and parse it in awk. No full status, no
+# per-file subprocesses.
+#
+# Bypass is `--no-verify`. If you are reaching for it, stop and ask a human instead.
+
+set -u
+
+RED=''; YEL=''; RST=''
+# printf '\033' supplies the real ESC byte; the literal '[31m' had none and printed garbage.
+if [ -t 2 ]; then _E=$(printf '\033'); RED="${_E}[31m"; YEL="${_E}[33m"; RST="${_E}[0m"; fi
+
+fail() { printf '%s\n' "${RED}BLOCKED (pre-commit): $1${RST}" >&2; }
+warn() { printf '%s\n' "${YEL}WARNING (pre-commit): $1${RST}" >&2; }
+
+# ------------------------------------------------------------- amend guard (0)
+# Rule 2: never `git commit --amend`.
+#
+# git tells a hook nothing about an amend, and the git-native signal in
+# prepare-commit-msg only exists for the message-REUSING forms (`--amend`,
+# `--amend --no-edit`). `git commit --amend -m "..."` looks byte-identical to a
+# normal commit from there — VERIFIED, it sailed straight through. So the primary
+# detector reads the invoking git process's own argv from /proc.
+#
+# Args are parsed properly rather than grepped: the value of -m/-F/-C/... is
+# skipped so that `git commit -m "docs: ban --amend"` is NOT a false positive.
+# Linux/WSL only; where /proc is unavailable this degrades to the
+# prepare-commit-msg check and the -m form is missed (documented in README.md).
+is_amend() {
+  _cmdf="/proc/$PPID/cmdline"
+  [ -r "$_cmdf" ] || return 1
+  [ "$(cat "/proc/$PPID/comm" 2>/dev/null)" = "git" ] || return 1
+  _prev=''; _amend=0
+  while IFS= read -r _arg; do
+    case "$_prev" in
+      -m|--message|-F|--file|-c|-C|-t|--template|--author|--date|--fixup|--squash)
+        _prev="$_arg"; continue ;;
+    esac
+    [ "$_arg" = "--amend" ] && _amend=1
+    _prev="$_arg"
+  done <<EOF
+$(tr '\0' '\n' < "$_cmdf")
+EOF
+  [ "$_amend" -eq 1 ]
+}
+
+if is_amend; then
+  fail "this is a \`git commit --amend\` (rule 2: NEVER amend, new commits only)."
+  printf '  HEAD %s\n' "$(git log -1 --format='%h %s' HEAD 2>/dev/null)" >&2
+  _remotes=$(git branch -r --contains HEAD 2>/dev/null | sed 's/^[ *]*//' | tr '\n' ' ')
+  if [ -n "$(printf '%s' "$_remotes" | tr -d ' ')" ]; then
+    printf '  %sHEAD IS ALREADY PUSHED%s — reachable from: %s\n' "$RED" "$RST" "$_remotes" >&2
+    printf '  Amending it is exactly the {{AMEND_INCIDENT_REF}} incident. Refusing.\n' >&2
+  fi
+  printf '%s\n' "  -> rules: {{RULES_DOC}}" >&2
+  exit 1
+fi
+
+# Staged paths, including deletions. Handle the no-HEAD (initial commit) case.
+EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  STAGED=$(git diff --cached --name-only)
+else
+  STAGED=$(git diff --cached --name-only "$EMPTY_TREE" 2>/dev/null || git diff --cached --name-only)
+fi
+
+# Deletions specifically (rule 7: {{PROTECTED_FROM_DELETION}} deletions must never be committed).
+if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  DELETED=$(git diff --cached --name-only --diff-filter=D)
+else
+  DELETED=''
+fi
+
+[ -n "$STAGED" ] || exit 0   # nothing staged; let git produce its own message
+
+rc=0
+
+# ---------------------------------------------------------------- (b) secrets
+# Always refused, in every lane. Checked first: this is the one with teeth.
+SECRETS=$(printf '%s\n' "$STAGED" | awk '
+{{SECRET_AWK}}
+')
+if [ -n "$SECRETS" ]; then
+  fail "secret-shaped file(s) staged. These are NEVER committed:"
+  # quoted + sed, not an unquoted expansion: a path with a space split across lines
+  # and a glob character in a filename expanded against the working tree, naming
+  # files that were never staged.
+  printf '%s\n' "$SECRETS" | sed 's/^/  /' >&2
+  rc=1
+fi
+
+# --------------------------------------------------------------- (a) excluded
+# {{BULK_LANE}}/ holds bulk regenerated output and is excluded by default — BUT a
+# component's pre-registration RECORD is permitted, because committing a SPEC
+# *before* its numbers are read is the core pre-registration defence, not
+# regenerated data. Permit (and ONLY these):
+#   {{BULK_ALLOW_MD}}
+#   {{BULK_ALLOW_LOGS}}
+# Everything else under {{BULK_LANE}}/ (*.parquet, *.npy, *.csv, non-logs json, nested
+# files, ...) stays blocked by default. {{ALWAYS_BLOCK}} is ALWAYS blocked,
+# record-shaped or not, and is tested first so it wins over the whitelist.
+EXCLUDED=$(printf '%s\n' "$STAGED" | awk '
+{{ALWAYS_BLOCK_RULE}}
+{{BULK_LANE_GUARD}}
+{{BULK_ALLOW_MD_RULE}}
+{{BULK_ALLOW_LOGS_RULE}}
+  { print }                                                  # everything else in the lane — BLOCK
+')
+if [ -n "$EXCLUDED" ]; then
+  fail "EXCLUDED path(s) staged ({{RULES_DOC}} rule 7):"
+  printf '%s\n' "$EXCLUDED" | sed 's/^/  /' >&2
+  printf '  ({{BULK_LANE}}/ permits only the allowlisted shapes; {{ALWAYS_BLOCK}} never)\n' >&2
+  rc=1
+fi
+
+{{PROTECTED_DEL_ASSIGN}}
+if [ -n "$AHEAD_DEL" ]; then
+  fail "deletion(s) under {{PROTECTED_FROM_DELETION}} staged — never commit these:"
+  printf '%s\n' "$AHEAD_DEL" | sed 's/^/  /' >&2
+  rc=1
+fi
+
+# ------------------------------------------------------------------ (c) lanes
+# Lane = first path component; repo-root files share the synthetic lane <root>.
+#
+# LANE_RULE is rendered from LANE_RULE_ENABLED (install.sh --no-lanes). When it is `no`
+# the SPAN check below is skipped and nothing else changes: $LANES is still computed,
+# because the registry mutex in (d) needs it to tell whose lane a path belongs to. So
+# "no lane rule" means "one commit may touch several top-level directories", NOT "lane
+# ownership is unenforced" — a repo that turns this off still cannot commit into another
+# session's claimed lane. Above ~20% cross-lane commits the span rule rejects work the
+# project considers normal and agents learn --no-verify instead; see ADOPT.md §4.1.
+LANE_RULE={{LANE_RULE_ENABLED}}
+
+LANES=$(printf '%s\n' "$STAGED" | awk -F/ '
+  NF > 1 { print $1; next }
+  NF == 1 && length($0) > 0 { print "<root>" }
+' | sort -u)
+LANE_COUNT=$(printf '%s\n' "$LANES" | grep -c . || true)
+
+if [ "$LANE_RULE" = yes ] && [ "${LANE_COUNT:-0}" -gt 1 ]; then
+  fail "staged set spans $LANE_COUNT lanes — commit one lane at a time (rule 1):"
+  printf '%s\n' "$LANES" | sed 's/^/  /' >&2
+  printf '  (this is what `git add -A` / `git add .` produces — stage explicit paths)\n' >&2
+  rc=1
+fi
+
+# --------------------------------------------------------------- (d) registry
+# Parse LIVE rows from {{REGISTRY_PATH}}. A row is live only if it is a real
+# table row: starts with |, is not the header, not the |---| separator, and is NOT
+# inside an HTML comment (commented-out example rows are skipped by design).
+REG=$(git rev-parse --show-toplevel 2>/dev/null)/{{REGISTRY_PATH}}
+if [ -f "$REG" ]; then
+  ME="${AGENT_SESSION_ID:-}"
+  # emit "session_id<TAB>prefix" for every prefix of every live row
+  ROWS=$(awk '
+    /<!--/ { inc = 1 }
+    inc == 0 && /^[[:space:]]*\|/ {
+      line = $0
+      if (line ~ /^[[:space:]]*\|[[:space:]]*-+/)        next   # |---| separator
+      if (line ~ /session_id/)                            next   # header
+      n = split(line, f, "|")
+      if (n < 5) next
+      sid = f[2]; pfx = f[4]
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", sid)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", pfx)
+      if (sid == "" || pfx == "") next
+      m = split(pfx, p, /[[:space:]]+/)
+      for (i = 1; i <= m; i++) if (p[i] != "") print sid "\t" p[i]
+    }
+    /-->/ { inc = 0 }
+  ' "$REG")
+
+  if [ -n "$ROWS" ]; then
+    COLLIDE=$(printf '%s\n' "$ROWS" | while IFS='	' read -r sid pfx; do
+      [ -n "$pfx" ] || continue
+      [ "$sid" = "$ME" ] && continue          # my own lane
+      printf '%s\n' "$STAGED" | awk -v p="$pfx" -v s="$sid" '
+        index($0, p) == 1 || index(p, $0) == 1 { print s "\t" p "\t" $0; exit }
+      '
+    done)
+    if [ -n "$COLLIDE" ]; then
+      if [ -n "$ME" ]; then
+        fail "staged paths collide with a LIVE lane owned by another session (rule 1):"
+        printf '  %s\n' "$COLLIDE" >&2
+        printf '  your AGENT_SESSION_ID=%s\n' "$ME" >&2
+        rc=1
+      else
+        # UNSET AGENT_SESSION_ID IS A REFUSAL, NOT A WARNING.
+        #
+        # This branch used to print three warnings and let the commit through — the mutex
+        # downgrading itself to advisory in precisely the situation it exists for. It happened
+        # to this project's own agent during the v4 concurrency run: it exported the variable
+        # as its first action, the harness started a fresh shell for every subsequent command,
+        # and by commit time it was gone. Nothing failed. The commit landed, and the only trace
+        # was an `unregistered-` prefix on a queued delta nobody was reading.
+        #
+        # A check that cannot tell whose row it is looking at must not resolve that in favour
+        # of proceeding. It refuses, and a HUMAN who genuinely means it says so out loud below.
+        ESCAPE_VAR="{{REGISTRY_ESCAPE_VAR}}"
+        eval "ESCAPE_VAL=\${$ESCAPE_VAR:-}"
+        case "$ESCAPE_VAL" in
+          1|yes|true|on|YES|TRUE|ON)
+            _gd=$(git rev-parse --git-dir 2>/dev/null || printf '.git')
+            case "$_gd" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) _gd="$(git rev-parse --show-toplevel 2>/dev/null)/$_gd" ;; esac
+            _sd="$_gd/{{STOP_STATE_SUBDIR}}"
+            mkdir -p "$_sd" 2>/dev/null || true
+            printf '%s\tregistry-escape\t%s=%s\t%s\t%s\n' \
+              "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ESCAPE_VAR" "$ESCAPE_VAL" \
+              "$(printf '%s' "$COLLIDE" | tr '\n' ';')" "$(pwd)" \
+              >> "$_sd/escapes.log" 2>/dev/null || true
+            warn "registry mutex BYPASSED by $ESCAPE_VAR=$ESCAPE_VAL — logged to $_sd/escapes.log"
+            printf '  overlapping live lane(s):\n' >&2
+            printf '  %s\n' "$COLLIDE" >&2
+            ;;
+          *)
+            fail "AGENT_SESSION_ID is UNSET and these staged paths overlap a LIVE lane:"
+            printf '  %s\n' "$COLLIDE" >&2
+            printf '  Without it this hook cannot tell whether that row is yours, so it refuses\n' >&2
+            printf '  rather than guessing. It used to warn and let the commit through; that is\n' >&2
+            printf '  how a mutex becomes advisory without anyone deciding to make it advisory.\n' >&2
+            printf '\n' >&2
+            printf '  If you are an AGENT: set it IN THE COMMIT COMMAND, not once per session --\n' >&2
+            printf '      AGENT_SESSION_ID=<your-lane-id> git commit -m "..."\n' >&2
+            printf '  Many harnesses run every command in a FRESH SHELL, so a one-off `export`\n' >&2
+            printf '  is already gone by the time this hook runs. That is not hypothetical: it\n' >&2
+            printf '  is how this check was found to be doing nothing.\n' >&2
+            printf '\n' >&2
+            printf '  If you are a HUMAN committing by hand, and you accept that the mutex\n' >&2
+            printf '  cannot protect this commit:\n' >&2
+            printf '      %s=1 git commit -m "..."      (every use is logged)\n' "{{REGISTRY_ESCAPE_VAR}}" >&2
+            rc=1
+            ;;
+        esac
+      fi
+    fi
+  fi
+fi
+
+# -------------------------------------------------- (e) knowledge-graph queue
+# CONVENIENCE PATH ONLY — NOT ENFORCEMENT. This does not fire on merge, rebase, amend, or on
+# a lane that ends without a commit. The end-of-lane contract in
+# {{PLAYBOOK_PATH}} ("KNOWLEDGE GRAPH") is what actually keeps .kg/ current;
+# this just saves the next agent from having to remember which paths changed.
+#
+# Three properties it must not break, all preserved deliberately:
+#   * FAST BY CONSTRUCTION (header, above) — one `printf`, no parsing, no per-file subprocess.
+#   * The lane-span check (c) reads $STAGED, computed once at the top. This writes into
+#     {{KG_DIR}}/pending/, which is gitignored and never staged, so it cannot add a second lane.
+#   * Only on success. A rejected commit queues nothing.
+if [ "$rc" -eq 0 ]; then
+  KG_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$KG_ROOT" ] && [ -d "$KG_ROOT/{{KG_DIR}}" ]; then
+    mkdir -p "$KG_ROOT/{{KG_DIR}}/pending" 2>/dev/null || true
+    printf '%s\n' "$STAGED" \
+      > "$KG_ROOT/{{KG_DIR}}/pending/${AGENT_SESSION_ID:-unregistered}-$(date -u +%Y%m%dT%H%M%SZ)-$$.paths" \
+      2>/dev/null || true
+  fi
+fi
+
+if [ "$rc" -ne 0 ]; then
+  printf '%s\n' "  -> rules: {{RULES_DOC}}" >&2
+fi
+exit $rc

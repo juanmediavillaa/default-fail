@@ -1,0 +1,37 @@
+# The install ledger now lives in the TARGET repo's .git/ directory, not here.
+# These two remain so an older copy of the installer cannot leave them behind.
+.installed
+.installed.tmp
+
+# Proof scratch, if PROOF_TMPDIR is pointed inside the repo
+.proof-scratch/
+
+# Editor / OS noise
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# sed -i.bak leftovers
+*.bak
+
+# ── scratch that must never ship ────────────────────────────────────────────────
+# Proof fixtures are built under a mktemp dir and removed on exit (proofs/run-all.sh).
+# Anything repo-shaped sitting IN this tree is therefore leftover manual debugging.
+# Two such directories (`r/`, `testrepo/`) survived from a /proc amend-guard
+# investigation and were still here at the first publication pass — see DECISIONS D34.
+/r/
+/testrepo/
+/scratch/
+/scratchpad/
+*.err
+
+# Editor / OS noise, widened after the above
+*.orig
+*.rej
+*.swo
+*.tmp
+\#*\#
+.\#*
+Thumbs.db

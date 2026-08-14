@@ -1,0 +1,89 @@
+# {{CRITERIA_DIR}}/ — criteria contracts. Everything here starts FALSE.
+
+**Machine-read directory.** `check.sh` parses `lanes/*.md`; `stop-gate.sh` runs `check.sh`
+at every turn boundary. Keep the field names and the block shape — a malformed block is
+reported as `no statement` and stays FAIL, which is the safe direction, but it tells you
+nothing useful.
+
+## The rule
+
+> Every criterion starts FALSE. Nothing flips to PASS without cited evidence — a
+> `file:line`, a command and its output, or a computed number. **"No problems found" is
+> not evidence** and leaves the criterion FAIL.
+
+The rule exists because the alternative was tried. In this repository a generated summary
+asserting one number survived two self-reviewed passes against a file that stated a
+different number twice, and the mechanical claim-checker built to catch exactly that
+returned `ok` on it. Neither was caught by a gate; both were caught by accident. A gate
+that defaults to pass is not a gate — it is the accident, formalised.
+
+## Shape
+
+```
+# criteria: <lane-id>
+state: open                    # open | closed. check.sh and the Stop hook read OPEN files only.
+task: one line on what this lane is for
+
+[criterion]
+id: q1-determinism
+statement: Two independent full scans produce byte-identical nodes.jsonl and edges.jsonl.
+status: fail
+evidence:
+verified_by:
+timestamp:
+```
+
+Fields, per criterion:
+
+| field | meaning | rule |
+|---|---|---|
+| `id` | stable slug, unique in the file | required |
+| `statement` | what must be true, phrased so it could be **falsified** | required |
+| `status` | `fail` \| `pass` | absent, empty or anything else ⇒ **fail** |
+| `evidence` | the citation | see below; may span lines indented by two spaces |
+| `verified_by` | who or what checked it (`{{EVALUATOR_NAME}}`, a command, a person) | required for pass |
+| `timestamp` | UTC of the check | required for pass |
+
+## What counts as evidence
+
+`check.sh` accepts a criterion as PASS only when the evidence matches at least one of:
+
+1. **`file:line`** — repo-relative, e.g. `{{CRITERIA_DIR}}/check.sh:1`. The citation must
+   **resolve**: the file must exist and be at least that long. A fabricated citation is
+   worse than no citation, because it reads as proof.
+2. **A command with its output** — a line beginning `$ ` followed by at least one output
+   line. The command alone is not evidence; nobody can tell whether it was run.
+3. **A hash or digest** — eight or more hex characters.
+4. **A named measurement** — `precision = 0.8929`, `orphan_rate: 0.118`.
+
+And it is rejected outright when the whole evidence field is one of the assertion phrases:
+`no problems found`, `looks correct`, `verified`, `checked`, `self-reviewed`, `n/a`,
+`none`, `obvious`, `by inspection`, `as expected`, `passed`, `ok`, `done`. These are
+listed by name so the failure message can tell you the shape you need, rather than
+"invalid".
+
+## Commands
+
+```sh
+sh {{CRITERIA_DIR}}/check.sh new <lane-id> "what this lane must achieve"
+sh {{CRITERIA_DIR}}/check.sh list              # every criterion and why it is failing
+sh {{CRITERIA_DIR}}/check.sh check             # exit 0 only when all are proven
+sh {{CRITERIA_DIR}}/check.sh check --no-citations   # skip citation resolution
+sh {{CRITERIA_DIR}}/check.sh close <lane-id>   # refuses while anything is unproven
+```
+
+## Who fills the evidence in
+
+Not the agent that did the work, wherever that is avoidable. Dispatch the
+**`{{EVALUATOR_NAME}}`** subagent: it is read-only, it is given the diff and this file and
+nothing else, and it never sees the reasoning that produced the work. That separation is
+the point — a grader that watched the work being justified grades the justification.
+
+Its verdict block is written in this same shape, so it can be pasted straight in. The
+orchestrator stamps `timestamp` and sets `verified_by: {{EVALUATOR_NAME}}`.
+
+## What this does not do
+
+It cannot tell whether a *statement* is the right thing to require. A contract full of
+easy criteria passes cleanly and proves nothing. The statements are a judgement call and
+stay one; the mechanism only guarantees that whatever you claimed, you cited.

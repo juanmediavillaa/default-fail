@@ -1,0 +1,67 @@
+name: proofs
+
+# This workflow is a THIN CALLER of proofs/run-all.sh and must stay that way.
+#
+# If a check lives here instead of in the script, it cannot be run locally, and a
+# contributor cannot reproduce a red build without pushing. Every assertion belongs in
+# run-all.sh; this file only decides where and on what it runs.
+#
+# The macOS job is deliberately NOT excluded and NOT allowed to hide. It runs with
+# continue-on-error so a macOS-specific failure is visible without blocking the merge
+# queue on a platform the author cannot test. A visible macOS failure is more honest
+# than pretending the platform does not exist.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    name: proofs (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: environment
+        run: |
+          git --version
+          uname -a
+          sh --version 2>/dev/null || true
+      - name: git identity
+        # The proof fixtures commit. A runner with no global identity fails at the first
+        # commit with "Please tell me who you are" — which looks exactly like a hook
+        # refusal. See ADOPT.md §5 Stage 4.
+        run: |
+          git config --global user.email "proofs@example.invalid"
+          git config --global user.name  "proof runner"
+      - name: run the proof suite
+        run: sh proofs/run-all.sh
+
+  macos:
+    name: proofs (macos-latest, advisory)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: environment
+        run: |
+          git --version
+          uname -a
+          sw_vers || true
+      - name: git identity
+        run: |
+          git config --global user.email "proofs@example.invalid"
+          git config --global user.name  "proof runner"
+      - name: run the proof suite
+        # Expected to be the first place a BSD-vs-GNU difference shows up. LIMITS.md
+        # lists what was statically audited; this job is what would turn that audit into
+        # a measurement. Until it has run at least once, treat macOS as untested.
+        run: sh proofs/run-all.sh

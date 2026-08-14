@@ -1,0 +1,11 @@
+# Shell, templates and Python must reach every clone as LF. A Windows clone with
+# core.autocrlf=true otherwise checks text files out as CRLF, and an sh script with
+# CRLF endings dies on its first line ("\r: command not found") — the installer
+# would be broken before a stranger could run it, and a rendered hook would carry
+# CRs into .githooks/. Proof P25 clones this repo with autocrlf=true and checks the
+# actual bytes; do not loosen these rules without re-running it.
+*        text=auto
+*.sh     text eol=lf
+*.tmpl   text eol=lf
+*.py     text eol=lf
+*.yml    text eol=lf

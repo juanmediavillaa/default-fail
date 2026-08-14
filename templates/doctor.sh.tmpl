@@ -1,0 +1,229 @@
+#!/bin/sh
+# doctor.sh — is the gate actually working in THIS checkout, right now?
+#
+#   sh doctor.sh          # human-readable report; exit 0 only if the gate is live
+#   sh doctor.sh --quiet  # summary line only
+#
+# WHY THIS EXISTS. Every other check in this system tests that files are present and
+# correct. None of them tests the thing that actually matters: that git, in this
+# checkout, on this machine, runs the hook when you commit. Those are different
+# questions, and the gap between them is silent:
+#
+#   - `core.hooksPath` is LOCAL config and is never committed, so a fresh clone has
+#     every hook file and runs NONE of them, without a word.
+#   - git ignores a non-executable hook SILENTLY. Windows mounts drop the exec bit.
+#   - a relative `core.hooksPath` resolves against each worktree's own checkout, so
+#     worktrees quietly run nothing.
+#   - with no git identity configured, a probe commit fails with "Please tell me who
+#     you are" — non-zero, at the exact step whose pass condition is "the commit was
+#     refused". That reads as a working gate and is not one.
+#
+# So this script ends with a REAL COMMIT ATTEMPT and checks that the hook refused it.
+# It runs that probe in a throwaway worktree, so your index, your working tree and your
+# branch are never touched — whatever the outcome.
+#
+# Run it after installing, after cloning, after `git worktree add`, and any time you
+# are about to trust the gate.
+
+set -u
+
+QUIET=0
+[ "${1:-}" = "--quiet" ] && QUIET=1
+
+RULES_DOC="{{RULES_DOC}}"
+CRITERIA_DIR="{{CRITERIA_DIR}}"
+LANE_RULE={{LANE_RULE_ENABLED}}
+SETTINGS_PATH="{{SETTINGS_PATH}}"
+REGISTRY_PATH="{{REGISTRY_PATH}}"
+
+FAILED=0
+WARNED=0
+UNVERIFIED=0
+
+ok()   { [ "$QUIET" -eq 1 ] || printf '  OK        %s\n' "$1"; }
+bad()  { FAILED=$((FAILED+1)); printf '  FAIL      %s\n' "$1"
+         [ -n "${2:-}" ] && printf '            -> %s\n' "$2"; return 0; }
+warn() { WARNED=$((WARNED+1)); [ "$QUIET" -eq 1 ] || { printf '  WARN      %s\n' "$1"
+         [ -n "${2:-}" ] && printf '            -> %s\n' "$2"; }; return 0; }
+unk()  { UNVERIFIED=$((UNVERIFIED+1)); printf '  UNVERIFIED %s\n' "$1"
+         [ -n "${2:-}" ] && printf '            -> %s\n' "$2"; return 0; }
+
+TOP=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "doctor: not inside a git repository." >&2; exit 2; }
+
+[ "$QUIET" -eq 1 ] || {
+  printf '\n== doctor: %s\n' "$TOP"
+}
+
+# ── 1. the hook files ───────────────────────────────────────────────────────────
+HOOKS="$TOP/.githooks"
+if [ ! -f "$HOOKS/pre-commit" ]; then
+  bad "hook files present" "no $HOOKS/pre-commit — nothing is installed here"
+else
+  ok "hook files present"
+  if [ -x "$HOOKS/pre-commit" ]; then
+    ok "pre-commit is executable"
+  else
+    bad "pre-commit is executable" \
+        "git IGNORES a non-executable hook silently. Fix: chmod +x .githooks/pre-commit  (or sh setup-hooks.sh)"
+  fi
+fi
+
+# ── 2. core.hooksPath: set, absolute, and pointing HERE ─────────────────────────
+# Absolute means POSIX (/...) OR a Windows drive-letter form (C:/... or C:\...).
+# Git for Windows stores C:/Users/... even when setup-hooks.sh passed /c/Users/...,
+# and rejecting that form made a HEALTHY Git Bash install report FAIL here, which
+# cascaded into 17 false proof failures. Proof P23 pins this predicate in both
+# files that carry it (this one and install.sh's verify stage).
+is_abs_path() {
+  case "$1" in
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+HP=$(git -C "$TOP" config core.hooksPath 2>/dev/null || true)
+if [ -z "$HP" ]; then
+  bad "core.hooksPath is set" \
+      "UNSET — this checkout runs NO hooks at all. It is local config and is never committed, so every fresh clone starts this way. Fix: sh setup-hooks.sh"
+else
+  ok "core.hooksPath is set"
+  if is_abs_path "$HP"; then
+    ok "core.hooksPath is absolute"
+  else
+    bad "core.hooksPath is absolute" \
+        "relative value '$HP' resolves against each worktree's own checkout, so a worktree on a branch without .githooks/ runs NOTHING, silently. Fix: sh setup-hooks.sh"
+  fi
+  if [ -f "$HP/pre-commit" ]; then
+    ok "core.hooksPath points at a real hooks directory"
+  else
+    bad "core.hooksPath points at a real hooks directory" \
+        "'$HP' has no pre-commit in it"
+  fi
+fi
+
+# ── 3. git identity — the failure that MASQUERADES as a working gate ────────────
+# Checked BEFORE the probe, because without it the probe commit fails for the wrong
+# reason and a non-zero exit reads as "the hook refused it".
+GI_EMAIL=$(git -C "$TOP" config user.email 2>/dev/null || true)
+GI_NAME=$(git -C "$TOP" config user.name 2>/dev/null || true)
+if [ -n "$GI_EMAIL" ] && [ -n "$GI_NAME" ]; then
+  ok "git identity configured ($GI_NAME <$GI_EMAIL>)"
+  IDENTITY_OK=1
+else
+  IDENTITY_OK=0
+  bad "git identity configured" \
+      "user.name and/or user.email unset. Any commit fails with 'Please tell me who you are' (exit 141) — which looks exactly like a hook refusal. Fix: git config user.email you@example.com && git config user.name 'your name'"
+fi
+
+# ── 4. the criteria layer, if installed ─────────────────────────────────────────
+if [ -n "$CRITERIA_DIR" ] && [ -d "$TOP/$CRITERIA_DIR" ]; then
+  if [ -f "$TOP/$CRITERIA_DIR/check.sh" ]; then ok "criteria checker present"
+  else bad "criteria checker present" "no $CRITERIA_DIR/check.sh"; fi
+  if [ -f "$TOP/$CRITERIA_DIR/stop-gate.sh" ]; then
+    ok "stop-gate present"
+    if [ -n "$SETTINGS_PATH" ] && [ -f "$TOP/$SETTINGS_PATH" ]; then
+      if grep -q 'stop-gate.sh' "$TOP/$SETTINGS_PATH" 2>/dev/null; then
+        ok "stop hook wired in $SETTINGS_PATH"
+      else
+        bad "stop hook wired in $SETTINGS_PATH" \
+            "the file exists but does not reference stop-gate.sh — the gate is installed and NOT armed"
+      fi
+    elif [ -n "$SETTINGS_PATH" ]; then
+      warn "stop hook wired in $SETTINGS_PATH" "settings file not present"
+    fi
+    # The harness reads its settings at startup. Nothing a shell can see proves the
+    # hook is armed in a RUNNING session; say so rather than implying otherwise.
+    [ "$QUIET" -eq 1 ] || printf '            (note: a Stop hook is registered at harness STARTUP. This checks the\n             wiring on disk, not that a running session has loaded it.)\n'
+  fi
+fi
+
+# ── 5. THE PROBE — does a commit actually trigger the hook? ─────────────────────
+# Run in a detached throwaway worktree so the caller's index, working tree and branch
+# are untouched no matter what happens.
+probe() {
+  if ! git -C "$TOP" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    unk "a real commit triggers the hook" \
+        "this repo has no commits yet, so a probe commit cannot be made. Re-run doctor after your first commit."
+    return 0
+  fi
+  if [ "$IDENTITY_OK" -eq 0 ]; then
+    unk "a real commit triggers the hook" \
+        "skipped: git identity is unset, so the probe would fail for that reason instead and prove nothing. Fix the identity first."
+    return 0
+  fi
+  WT=$(mktemp -d 2>/dev/null) || { unk "a real commit triggers the hook" "mktemp failed"; return 0; }
+  rm -rf "$WT"
+  if ! git -C "$TOP" worktree add --detach -q "$WT" HEAD >/dev/null 2>&1; then
+    unk "a real commit triggers the hook" \
+        "could not create a probe worktree (git worktree needs >= 2.31). Run VERIFY.md by hand."
+    rm -rf "$WT" 2>/dev/null
+    return 0
+  fi
+  # WHICH refusal to provoke depends on what this repo actually armed. The probe used to
+  # be a two-lane commit unconditionally, so installing with --no-lanes produced a healthy
+  # gate that doctor reported as DEAD: the probe commit was supposed to be accepted, and
+  # doctor read acceptance as "the hook never ran". Caught by P30 on the same run that
+  # added --no-lanes. With the span check off, the probe uses the amend ban instead —
+  # which is enforced by git's own prepare-commit-msg signal, is not configurable, and
+  # therefore cannot be disabled out from under this check the way the lane rule can.
+  if [ "$LANE_RULE" = yes ]; then
+    PROBE_KIND=lane
+    mkdir -p "$WT/dfprobe1" "$WT/dfprobe2"
+    echo probe > "$WT/dfprobe1/a.txt"
+    echo probe > "$WT/dfprobe2/b.txt"
+    OUT=$( cd "$WT" && git add dfprobe1/a.txt dfprobe2/b.txt >/dev/null 2>&1 && \
+           git commit -m "doctor probe: this commit MUST be refused" 2>&1 )
+    RC=$?
+  else
+    PROBE_KIND=amend
+    OUT=$( cd "$WT" && git commit --amend --no-edit 2>&1 )
+    RC=$?
+  fi
+  git -C "$TOP" worktree remove --force "$WT" >/dev/null 2>&1 || rm -rf "$WT" 2>/dev/null
+  git -C "$TOP" worktree prune >/dev/null 2>&1
+
+  if [ $RC -eq 0 ]; then
+    if [ "$PROBE_KIND" = amend ]; then
+      bad "a real commit triggers the hook" \
+          "THE PROBE AMEND SUCCEEDED. This repo installed with the lane rule OFF, so the probe used the amend ban instead — and \`git commit --amend\` was accepted, so no hook ran. Every check above can pass while this fails. Fix: sh setup-hooks.sh, then re-run doctor."
+    else
+      bad "a real commit triggers the hook" \
+          "THE PROBE COMMIT SUCCEEDED. A commit spanning two lanes was accepted, so the hook did not run. Every check above can pass while this fails — that is why this check exists. Fix: sh setup-hooks.sh, then re-run doctor."
+    fi
+    return 0
+  fi
+  # Non-zero is not enough. Read the message.
+  if [ "$PROBE_KIND" = amend ] && printf '%s' "$OUT" | grep -qi 'amend'; then
+    ok "a real commit triggers the hook (refused an amend; lane rule is OFF in this repo)"
+  elif printf '%s' "$OUT" | grep -q 'spans 2 lanes'; then
+    ok "a real commit triggers the hook (refused, spanning 2 lanes)"
+  elif printf '%s' "$OUT" | grep -qi 'please tell me who you are'; then
+    bad "a real commit triggers the hook" \
+        "the commit failed because git has no author identity, NOT because the hook refused it. The gate is unproven."
+  elif printf '%s' "$OUT" | grep -q 'BLOCKED (pre-commit)'; then
+    warn "a real commit triggers the hook" \
+         "the hook fired, but on a different rule than the lane check: $(printf '%s' "$OUT" | grep -m1 'BLOCKED (pre-commit)'). The gate is live; your config may not match this repo's layout."
+  else
+    bad "a real commit triggers the hook" \
+        "the commit failed, but not with a message from this hook. First line: $(printf '%s' "$OUT" | head -1)"
+  fi
+}
+probe
+
+# ── summary ─────────────────────────────────────────────────────────────────────
+printf '\n'
+if [ "$FAILED" -ne 0 ]; then
+  printf 'doctor: NOT HEALTHY — %d check(s) failed' "$FAILED"
+  [ "$UNVERIFIED" -ne 0 ] && printf ', %d unverified' "$UNVERIFIED"
+  printf '\n'
+  printf '        The gate is not protecting this checkout. Rules: %s\n' "$RULES_DOC"
+  exit 1
+fi
+if [ "$UNVERIFIED" -ne 0 ]; then
+  printf 'doctor: INCONCLUSIVE — everything checkable passed, but %d check(s) could not run.\n' "$UNVERIFIED"
+  printf '        The commit probe is the one that matters; do not assume it would have passed.\n'
+  exit 1
+fi
+printf 'doctor: HEALTHY — hooks are wired and a real commit was refused by the hook.\n'
+[ "$WARNED" -ne 0 ] && printf '        (%d warning(s) above.)\n' "$WARNED"
+exit 0
