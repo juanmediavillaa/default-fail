@@ -1,3 +1,23 @@
+> ## Superseded
+>
+> This repository is no longer the current version of this work. It covers the
+> gate mechanism alone — evidence-bound criteria enforced through git hooks.
+>
+> **→ [agent-research-protocol](https://github.com/juanmediavillaa/agent-research-protocol)**
+> covers the whole pattern: ten practices, agent roles, the criteria checker, and
+> a measured record of which parts caught anything across seven projects.
+>
+> That measurement is the reason for the move. The gates in this repository were
+> run on real work and refused almost nothing; what caught things was independent
+> review. The successor says so in its own first section rather than in a
+> footnote. Nothing here is wrong — it is incomplete, and it overstates the value
+> of the part it documents.
+>
+> This repository stays up because the successor cites it, and because removing
+> it would break the record. It is not maintained.
+
+---
+
 # default-fail
 
 **Gates that refuse an AI agent's unproven claims, and proofs that the gates themselves work.**
